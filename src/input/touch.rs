@@ -12,6 +12,7 @@
 //!   published ImGui window rects in rotated screen coordinates:
 //!     * Inside UI rect  -> `CapturedByUi` (forwarded to ImGui only, zero bleed-through).
 //!     * Outside UI rect -> `Passthrough` (forwarded to `/dev/uinput` at native rate).
+//!
 //!   Per-slot isolation means multi-touch works simultaneously in the background app
 //!   and the overlay without stuck fingers.
 
@@ -331,9 +332,8 @@ impl InputManager {
         {
             Ok(mut vt) => {
                 for dev in &devices {
-                    let res = unsafe {
-                        libc::ioctl(dev.fd, ioctl_req(EVIOCGRAB), 1 as libc::c_int)
-                    };
+                    let res =
+                        unsafe { libc::ioctl(dev.fd, ioctl_req(EVIOCGRAB), 1 as libc::c_int) };
                     if res == 0 {
                         grabbed_fds.push(dev.fd);
                     } else {
@@ -356,13 +356,15 @@ impl InputManager {
                 }
             }
             Err(e) => {
-                crate::log_w!("uinput unavailable ({}); using passive read-only fallback", e);
+                crate::log_w!(
+                    "uinput unavailable ({}); using passive read-only fallback",
+                    e
+                );
                 (None, InputMode::PassiveFallback)
             }
         };
 
-        let injector =
-            TouchInjector::new(mode == InputMode::UinputPassthrough, inject_wake_fd[1]);
+        let injector = TouchInjector::new(mode == InputMode::UinputPassthrough, inject_wake_fd[1]);
 
         Ok(Self {
             devices,
@@ -619,8 +621,7 @@ impl InputManager {
                             continue;
                         }
 
-                        let screen_pt =
-                            raw_to_screen(slot.raw_x, slot.raw_y, dev.bounds, viewport);
+                        let screen_pt = raw_to_screen(slot.raw_x, slot.raw_y, dev.bounds, viewport);
 
                         // Decide ownership once when the finger first touches down.
                         if slot.capture == SlotCapture::Undecided {
@@ -814,8 +815,13 @@ mod tests {
     #[test]
     fn fast_tap_delivers_hover_then_press_then_release_then_park() {
         // Finger tapped and already lifted before Frame 1 (`is_down = false`, `pending_press = Some`)
-        let (p1, pos1, down1) =
-            step_pointer_phase(PointerPhase::Idle, false, 300.0, 400.0, Some((300.0, 400.0)));
+        let (p1, pos1, down1) = step_pointer_phase(
+            PointerPhase::Idle,
+            false,
+            300.0,
+            400.0,
+            Some((300.0, 400.0)),
+        );
         assert_eq!(pos1, [300.0, 400.0]);
         assert!(!down1); // Frame 1: hover only
 

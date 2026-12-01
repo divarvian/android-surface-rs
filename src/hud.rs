@@ -56,7 +56,10 @@ impl<'ui> HudCanvas<'ui> {
 
     /// Draw a straight line segment.
     pub fn line(&self, p1: [f32; 2], p2: [f32; 2], color: [f32; 4], thickness: f32) {
-        self.draw.add_line(p1, p2, color).thickness(thickness).build();
+        self.draw
+            .add_line(p1, p2, color)
+            .thickness(thickness)
+            .build();
     }
 
     /// Draw a hollow rectangle with optional corner rounding.

@@ -78,22 +78,18 @@ fn main() {
         .and_then(ThemePreset::from_config_key)
         .unwrap_or_default();
 
-    let mut overlay_cfg = OverlayConfig::default();
-    overlay_cfg.target_fps = loaded.get_u32("target_fps", 60).clamp(15, 120);
-    overlay_cfg.idle_fps = if demo.power_saving { Some(15) } else { None };
-    overlay_cfg.hide_from_record = loaded.get_bool("hide_from_record", false);
-    overlay_cfg.streamer_mode = loaded.get_bool("streamer_mode", true);
-    overlay_cfg.theme = saved_theme;
+    let overlay_cfg = OverlayConfig {
+        target_fps: loaded.get_u32("target_fps", 60).clamp(15, 120),
+        idle_fps: if demo.power_saving { Some(15) } else { None },
+        hide_from_record: loaded.get_bool("hide_from_record", false),
+        streamer_mode: loaded.get_bool("streamer_mode", true),
+        theme: saved_theme,
+        ..OverlayConfig::default()
+    };
 
     let mut layout = WindowLayoutState::with_initial(
-        [
-            loaded.get_f32("win_x", 0.0),
-            loaded.get_f32("win_y", 0.0),
-        ],
-        [
-            loaded.get_f32("win_w", 0.0),
-            loaded.get_f32("win_h", 0.0),
-        ],
+        [loaded.get_f32("win_x", 0.0), loaded.get_f32("win_y", 0.0)],
+        [loaded.get_f32("win_w", 0.0), loaded.get_f32("win_h", 0.0)],
     );
 
     let mut last_saved_fps = overlay_cfg.target_fps;
@@ -200,7 +196,11 @@ fn render_demo_body(ui: &imgui::Ui, ctx: &mut FrameContext<'_>, demo: &mut DemoS
             combo_box(ui, ctx, "Theme", current_theme.display_name(), |ctx| {
                 for &preset in ThemePreset::ALL {
                     let selected = preset == ctx.theme;
-                    if ui.selectable_config(preset.display_name()).selected(selected).build() {
+                    if ui
+                        .selectable_config(preset.display_name())
+                        .selected(selected)
+                        .build()
+                    {
                         ctx.theme = preset;
                     }
                 }
@@ -213,7 +213,10 @@ fn render_demo_body(ui: &imgui::Ui, ctx: &mut FrameContext<'_>, demo: &mut DemoS
             if ui.slider_config("Target FPS", 15, 120).build(&mut fps) {
                 ctx.target_fps = fps.max(1) as u32;
             }
-            if ui.checkbox("Smart Idle FPS (15 FPS when untouched)", &mut demo.power_saving) {
+            if ui.checkbox(
+                "Smart Idle FPS (15 FPS when untouched)",
+                &mut demo.power_saving,
+            ) {
                 demo.dirty = true;
             }
 
@@ -289,7 +292,10 @@ fn render_demo_body(ui: &imgui::Ui, ctx: &mut FrameContext<'_>, demo: &mut DemoS
             ui.text(format!("UI Hit Rects: {}", ctx.last_hit_rect_count));
             let mouse_pos = ui.io().mouse_pos;
             if mouse_pos[0] > -1e10 {
-                ui.text(format!("Pointer: ({:.0}, {:.0})", mouse_pos[0], mouse_pos[1]));
+                ui.text(format!(
+                    "Pointer: ({:.0}, {:.0})",
+                    mouse_pos[0], mouse_pos[1]
+                ));
             } else {
                 ui.text("Pointer: (parked)");
             }

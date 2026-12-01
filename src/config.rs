@@ -70,8 +70,12 @@ impl ConfigStore {
         let body = self.serialize();
         std::fs::write(&tmp_path, body)
             .map_err(|e| format!("Failed to write temp config {:?}: {}", tmp_path, e))?;
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| format!("Failed to rename config {:?} -> {:?}: {}", tmp_path, path, e))?;
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "Failed to rename config {:?} -> {:?}: {}",
+                tmp_path, path, e
+            )
+        })?;
         Ok(())
     }
 
@@ -109,8 +113,10 @@ impl ConfigStore {
     }
 
     pub fn set_bool(&mut self, key: &str, value: bool) {
-        self.entries
-            .insert(key.to_string(), if value { "true" } else { "false" }.to_string());
+        self.entries.insert(
+            key.to_string(),
+            if value { "true" } else { "false" }.to_string(),
+        );
     }
 
     pub fn set_u32(&mut self, key: &str, value: u32) {
@@ -119,7 +125,8 @@ impl ConfigStore {
 
     pub fn set_f32(&mut self, key: &str, value: f32) {
         if value.is_finite() {
-            self.entries.insert(key.to_string(), format!("{:.2}", value));
+            self.entries
+                .insert(key.to_string(), format!("{:.2}", value));
         }
     }
 }

@@ -130,8 +130,9 @@ impl<'a> FrameContext<'a> {
         let pos = ui.window_pos();
         let size = ui.window_size();
         if size[0] > 0.0 && size[1] > 0.0 {
-            self.hit_rects
-                .push(UiRect::new(pos[0], pos[1], size[0], size[1]).expanded(DEFAULT_HIT_PADDING_PX));
+            self.hit_rects.push(
+                UiRect::new(pos[0], pos[1], size[0], size[1]).expanded(DEFAULT_HIT_PADDING_PX),
+            );
         }
     }
 

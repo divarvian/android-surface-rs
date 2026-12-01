@@ -236,11 +236,7 @@ impl VirtualTouch {
 
             let mut ui_dev: UinputUserDev = std::mem::zeroed();
             let dev_name = random_ident("input_");
-            for (i, b) in dev_name
-                .bytes()
-                .take(UINPUT_MAX_NAME_SIZE - 1)
-                .enumerate()
-            {
+            for (i, b) in dev_name.bytes().take(UINPUT_MAX_NAME_SIZE - 1).enumerate() {
                 ui_dev.name[i] = b as c_char;
             }
 
@@ -318,18 +314,19 @@ impl VirtualTouch {
         let mut buf = [InputEvent::default(); 96];
         let mut count = 0usize;
 
-        let push = |buf: &mut [InputEvent; 96], count: &mut usize, type_: u16, code: u16, value: i32| {
-            if *count < buf.len() {
-                buf[*count] = InputEvent {
-                    tv_sec: 0,
-                    tv_usec: 0,
-                    type_,
-                    code,
-                    value,
-                };
-                *count += 1;
-            }
-        };
+        let push =
+            |buf: &mut [InputEvent; 96], count: &mut usize, type_: u16, code: u16, value: i32| {
+                if *count < buf.len() {
+                    buf[*count] = InputEvent {
+                        tv_sec: 0,
+                        tv_usec: 0,
+                        type_,
+                        code,
+                        value,
+                    };
+                    *count += 1;
+                }
+            };
 
         let mut any_active = false;
         let mut dirty = false;

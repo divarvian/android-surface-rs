@@ -11,7 +11,11 @@ fn main() -> Result<(), String> {
             let injector = ctx.touch_injector().clone();
             ui.text(format!(
                 "Injector Available: {}",
-                if injector.is_available() { "YES (/dev/uinput)" } else { "NO (passive)" }
+                if injector.is_available() {
+                    "YES (/dev/uinput)"
+                } else {
+                    "NO (passive)"
+                }
             ));
             ui.text(format!("Last Action: {}", last_action));
             ui.separator();
@@ -19,10 +23,8 @@ fn main() -> Result<(), String> {
             let cx = ctx.width as f32 * 0.5;
             let cy = ctx.height as f32 * 0.75;
 
-            if ui.button("Tap Bottom Center") {
-                if injector.tap(cx, cy, 40) {
-                    last_action = format!("tap({:.0}, {:.0})", cx, cy);
-                }
+            if ui.button("Tap Bottom Center") && injector.tap(cx, cy, 40) {
+                last_action = format!("tap({:.0}, {:.0})", cx, cy);
             }
             if ui.button("Swipe Left -> Right") {
                 let x1 = ctx.width as f32 * 0.25;

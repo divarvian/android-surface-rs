@@ -81,10 +81,10 @@ impl Default for StrongPointer {
 #[repr(C)]
 #[derive(Default)]
 struct UiDisplayState {
-    layer_stack_id: u32,      // LayerStack::id
-    orientation: u32,         // Rotation enum (0-3)
-    layer_stack_width: i32,   // Size::width
-    layer_stack_height: i32,  // Size::height
+    layer_stack_id: u32,     // LayerStack::id
+    orientation: u32,        // Rotation enum (0-3)
+    layer_stack_width: i32,  // Size::width
+    layer_stack_height: i32, // Size::height
 }
 
 /// C++ `DisplayInfo` (legacy, Android 8–10).
@@ -789,7 +789,10 @@ impl SurfaceComposerClient {
         }
     }
 
-    fn query_display_with_token(&self, display_token: &StrongPointer) -> Result<DisplayInfo, String> {
+    fn query_display_with_token(
+        &self,
+        display_token: &StrongPointer,
+    ) -> Result<DisplayInfo, String> {
         let version = self.funcs.android_version;
 
         if version >= 11 {

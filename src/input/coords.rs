@@ -80,9 +80,9 @@ pub fn raw_to_screen(
 
     let (sx, sy) = match viewport.orientation {
         0 => (norm_x * w, norm_y * h),
-        1 => (norm_y * w, (1.0 - norm_x) * h),           // 90° CCW
-        2 => ((1.0 - norm_x) * w, (1.0 - norm_y) * h),   // 180°
-        3 => ((1.0 - norm_y) * w, norm_x * h),           // 270° CCW
+        1 => (norm_y * w, (1.0 - norm_x) * h), // 90° CCW
+        2 => ((1.0 - norm_x) * w, (1.0 - norm_y) * h), // 180°
+        3 => ((1.0 - norm_y) * w, norm_x * h), // 270° CCW
         _ => (norm_x * w, norm_y * h),
     };
 
@@ -139,9 +139,9 @@ pub fn screen_to_virtual(
 
     let (raw_nx, raw_ny) = match viewport.orientation {
         0 => (nx, ny),
-        1 => (1.0 - ny, nx),         // Inverse of 90° CCW
-        2 => (1.0 - nx, 1.0 - ny),   // Inverse of 180°
-        3 => (ny, 1.0 - nx),         // Inverse of 270° CCW
+        1 => (1.0 - ny, nx),       // Inverse of 90° CCW
+        2 => (1.0 - nx, 1.0 - ny), // Inverse of 180°
+        3 => (ny, 1.0 - nx),       // Inverse of 270° CCW
         _ => (nx, ny),
     };
 
@@ -315,8 +315,18 @@ mod tests {
             };
             let (sx, sy) = raw_to_screen(324, 1680, bounds, vp).unwrap();
             let (vx, vy) = screen_to_virtual(sx, sy, vp, 1080, 2400).unwrap();
-            assert!((vx - 324).abs() <= 1, "orientation {} vx={}", orientation, vx);
-            assert!((vy - 1680).abs() <= 1, "orientation {} vy={}", orientation, vy);
+            assert!(
+                (vx - 324).abs() <= 1,
+                "orientation {} vx={}",
+                orientation,
+                vx
+            );
+            assert!(
+                (vy - 1680).abs() <= 1,
+                "orientation {} vy={}",
+                orientation,
+                vy
+            );
         }
     }
 }

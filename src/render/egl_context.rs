@@ -40,7 +40,11 @@ pub struct EglContext {
 }
 
 impl EglContext {
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn new(window: *mut ANativeWindow) -> Result<Self, String> {
+        if window.is_null() {
+            return Err("ANativeWindow pointer is null".into());
+        }
         crate::log_d!("[EGL] new() window={:p}", window);
 
         let lib = unsafe { libloading::Library::new("libEGL.so") }
@@ -92,10 +96,9 @@ impl EglContext {
             .create_context(display, config, None, &context_attrib_list)
             .map_err(|e| format!("eglCreateContext failed: {:?}", e))?;
 
-        let surface = unsafe {
-            instance.create_window_surface(display, config, window as *mut c_void, None)
-        }
-        .map_err(|e| format!("eglCreateWindowSurface failed: {:?}", e))?;
+        let surface =
+            unsafe { instance.create_window_surface(display, config, window as *mut c_void, None) }
+                .map_err(|e| format!("eglCreateWindowSurface failed: {:?}", e))?;
 
         instance
             .make_current(display, Some(surface), Some(surface), Some(context))
@@ -115,7 +118,11 @@ impl EglContext {
 
     /// Swap the underlying `EGLSurface` to a new `ANativeWindow` while preserving
     /// the OpenGL ES 3 `EGLContext` (shaders, textures, font atlas stay intact).
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn update_surface(&mut self, window: *mut ANativeWindow) -> Result<(), String> {
+        if window.is_null() {
+            return Err("ANativeWindow pointer is null".into());
+        }
         if self.is_shutdown {
             return Err("EglContext already shut down".into());
         }
@@ -138,8 +145,12 @@ impl EglContext {
         }
 
         let new_surface = unsafe {
-            self.instance
-                .create_window_surface(self.display, self.config, window as *mut c_void, None)
+            self.instance.create_window_surface(
+                self.display,
+                self.config,
+                window as *mut c_void,
+                None,
+            )
         }
         .map_err(|e| format!("eglCreateWindowSurface failed: {:?}", e))?;
 

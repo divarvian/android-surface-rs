@@ -300,9 +300,12 @@ impl InjectionEngine {
 
     /// Returns `true` if any timed `Tap` or `Swipe` needs periodic `poll()` wakeups.
     pub fn has_timed_gesture(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|s| matches!(s.gesture, ActiveGesture::Tap { .. } | ActiveGesture::Swipe { .. }))
+        self.slots.iter().any(|s| {
+            matches!(
+                s.gesture,
+                ActiveGesture::Tap { .. } | ActiveGesture::Swipe { .. }
+            )
+        })
     }
 
     /// Advance timed gestures to `now` and write active injected fingers into
@@ -430,7 +433,13 @@ mod tests {
         assert_eq!(fingers[PHYSICAL_VIRTUAL_SLOTS].y, 1000);
 
         let mut fingers2 = [VirtualFinger::default(); MAX_VIRTUAL_SLOTS];
-        eng.step_into(t0 + Duration::from_millis(60), vp, 1000, 2000, &mut fingers2);
+        eng.step_into(
+            t0 + Duration::from_millis(60),
+            vp,
+            1000,
+            2000,
+            &mut fingers2,
+        );
         assert!(!fingers2[PHYSICAL_VIRTUAL_SLOTS].active);
         assert!(!eng.has_timed_gesture());
     }

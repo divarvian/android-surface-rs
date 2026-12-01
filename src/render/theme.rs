@@ -175,21 +175,12 @@ pub fn apply_colors(style: &mut imgui::Style, p: &ThemePalette) {
     style[imgui::StyleColor::ResizeGripHovered] = [p.accent[0], p.accent[1], p.accent[2], 0.67];
     style[imgui::StyleColor::ResizeGripActive] = [p.accent[0], p.accent[1], p.accent[2], 0.95];
 
-    style[imgui::StyleColor::Tab] = [
-        p.bg[0] + 0.03,
-        p.bg[1] + 0.03,
-        p.bg[2] + 0.04,
-        1.0,
-    ];
+    style[imgui::StyleColor::Tab] = [p.bg[0] + 0.03, p.bg[1] + 0.03, p.bg[2] + 0.04, 1.0];
     style[imgui::StyleColor::TabHovered] = p.frame_hover;
     style[imgui::StyleColor::TabActive] = p.accent;
     style[imgui::StyleColor::TabUnfocused] = p.bg;
-    style[imgui::StyleColor::TabUnfocusedActive] = [
-        p.accent[0] * 0.5,
-        p.accent[1] * 0.5,
-        p.accent[2] * 0.5,
-        1.0,
-    ];
+    style[imgui::StyleColor::TabUnfocusedActive] =
+        [p.accent[0] * 0.5, p.accent[1] * 0.5, p.accent[2] * 0.5, 1.0];
 
     style[imgui::StyleColor::PlotLines] = p.accent;
     style[imgui::StyleColor::PlotLinesHovered] = p.accent_hover;
@@ -207,8 +198,14 @@ mod tests {
     #[test]
     fn theme_preset_config_keys_round_trip() {
         for &preset in ThemePreset::ALL {
-            assert_eq!(ThemePreset::from_config_key(preset.config_key()), Some(preset));
-            assert_eq!(ThemePreset::from_config_key(preset.display_name()), Some(preset));
+            assert_eq!(
+                ThemePreset::from_config_key(preset.config_key()),
+                Some(preset)
+            );
+            assert_eq!(
+                ThemePreset::from_config_key(preset.display_name()),
+                Some(preset)
+            );
         }
         assert_eq!(ThemePreset::from_config_key("unknown"), None);
     }

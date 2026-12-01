@@ -10,6 +10,18 @@ It talks directly to Android's **SurfaceFlinger** (`libgui.so` / `libutils.so`),
 
 ---
 
+## Screenshots
+
+> Add on-device captures under `docs/screenshots/` to showcase portrait, landscape, collapsed title bar, and theme presets:
+>
+> <!--
+> | Portrait | Landscape | Collapsed & HUD |
+> | :---: | :---: | :---: |
+> | ![Portrait](docs/screenshots/portrait.png) | ![Landscape](docs/screenshots/landscape.png) | ![Collapsed](docs/screenshots/collapsed.png) |
+> -->
+
+---
+
 ## Features
 
 - **Zero-Lag Square Surface Rotation (`M × M`)**
@@ -164,6 +176,22 @@ View logs in real time:
 ```bash
 adb logcat -s AndroidSurface
 ```
+
+---
+
+## Contributing
+
+Contributions, bug reports (especially Android ROM/version-specific `libgui.so` symbols), and pull requests are welcome!
+
+Before opening a PR, please make sure formatting, lints, and host tests pass:
+
+```bash
+cargo fmt --check
+cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+cargo test --target x86_64-unknown-linux-gnu
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ---
 

@@ -291,7 +291,11 @@ fn configure_fonts(
                 None
             }
             Err(e) => {
-                crate::log_w!("Failed to read font {:?} ({}), falling back to built-in", path, e);
+                crate::log_w!(
+                    "Failed to read font {:?} ({}), falling back to built-in",
+                    path,
+                    e
+                );
                 None
             }
         },
