@@ -1,4 +1,4 @@
-//! Fullscreen HUD + custom RGBA8 texture + `keep_awake()` example.
+//! Fullscreen HUD + `keep_awake()` example.
 
 use android_surface::{collapsible_window, OverlayApp, OverlayConfig, WindowLayoutState};
 
@@ -11,7 +11,6 @@ fn main() -> Result<(), String> {
 
     OverlayApp::run(OverlayConfig::default(), |ui, ctx| {
         if animate {
-            // Keep full target_fps while HUD animation is running
             ctx.keep_awake();
             phase = (phase + ui.io().delta_time * 2.0) % std::f32::consts::TAU;
         }
@@ -37,7 +36,7 @@ fn main() -> Result<(), String> {
             );
         }
 
-        let rect = collapsible_window(ui, "HUD Demo", &mut layout, ctx, |ctx| {
+        collapsible_window(ui, "HUD Demo", &mut layout, ctx, |ctx| {
             ui.checkbox("Corner Box", &mut show_box);
             ui.checkbox("Crosshair", &mut show_crosshair);
             ui.checkbox("Animate (keep_awake)", &mut animate);
@@ -45,6 +44,5 @@ fn main() -> Result<(), String> {
                 ctx.running = false;
             }
         });
-        vec![rect]
     })
 }

@@ -28,6 +28,10 @@ It talks directly to Android's **SurfaceFlinger** (`libgui.so` / `libutils.so`),
   Automatically throttles rendering (default `Some(15)` FPS after 2 s without UI touch) and wakes instantaneously on touch, rotation, privacy toggles, or `ctx.keep_awake()` for real-time HUD animations.
 - **Synchronous RGBA8 Texture API & Fullscreen `HudCanvas`**
   Zero-dependency GPU texture uploads (`ctx.create_rgba_texture`, `ctx.update_rgba_texture`, `ctx.destroy_texture` with automatic cleanup on drop) and a clipped fullscreen background HUD helper (`ctx.hud(ui)`: `fps_badge`, `crosshair`, `corner_box`, `text_outlined`, `line`, `rect`, `circle`, `image`).
+- **Auto Hit-Test Multi-Window & Popups**
+  `collapsible_window()`, `combo_box()`, `popup()`, and `ctx.register_current_window(ui)` automatically collect hit-test regions every frame (even when collapsed or when dropdown popups extend outside the parent window) — no manual `Vec<UiRect>` boilerplate.
+- **Live Theme Presets & Zero-Dep Config Persistence**
+  Switch cleanly between `DarkViolet`, `CyberCyan`, `NordDark`, and `CrimsonDark` (or custom `ThemePalette`) at runtime without layout rescaling, and persist settings atomically with `ConfigStore` (`key = value`, zero `serde`/`toml` bloat).
 - **Live Privacy Controls**
   Supports toggling `FLAG_SECURE` (*Hide from Recording*) and *Streamer Mode* at runtime by swapping only the `EGLSurface` while keeping shaders, font atlas, and UI state intact.
 - **Graceful Cleanup**
@@ -76,7 +80,7 @@ Add `android-surface` to your `Cargo.toml`:
 android-surface = { git = "https://github.com/divarvian/android-surface-rs.git" }
 ```
 
-Create a floating overlay in ~20 lines of Rust (see [`examples/minimal.rs`](examples/minimal.rs) and [`examples/hud.rs`](examples/hud.rs)):
+Create a floating overlay in ~20 lines of Rust (see [`examples/minimal.rs`](examples/minimal.rs), [`examples/hud.rs`](examples/hud.rs), and [`examples/multi_window.rs`](examples/multi_window.rs)):
 
 ```rust
 use android_surface::{collapsible_window, OverlayApp, OverlayConfig, WindowLayoutState};
@@ -86,7 +90,7 @@ fn main() -> Result<(), String> {
     let mut counter: u32 = 0;
 
     OverlayApp::run(OverlayConfig::default(), |ui, ctx| {
-        let rect = collapsible_window(ui, "Minimal Overlay", &mut layout, ctx, |ctx| {
+        collapsible_window(ui, "Minimal Overlay", &mut layout, ctx, |ctx| {
             ui.text(format!(
                 "Display: {}x{} ({}°)",
                 ctx.width,
@@ -101,7 +105,6 @@ fn main() -> Result<(), String> {
                 ctx.running = false;
             }
         });
-        vec![rect]
     })
 }
 ```
@@ -152,6 +155,20 @@ View logs in real time:
 ```bash
 adb logcat -s AndroidSurface
 ```
+
+---
+
+## Credits & Acknowledgments
+
+`android-surface-rs` builds on the shoulders of outstanding open-source projects and community work (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full details):
+
+- **[Dear ImGui](https://github.com/ocornut/imgui)** by Omar Cornut & contributors (*MIT*) — the immediate-mode GUI engine powering all windows, widgets, and draw lists.
+- **[imgui-rs](https://github.com/imgui-rs/imgui-rs) & `imgui-glow-renderer`** by Joonas Javanainen & contributors (*MIT / Apache-2.0*) — safe Rust bindings and OpenGL ES 3 renderer backend.
+- **[glow](https://github.com/grovesNL/glow)** (*MIT / Apache-2.0*) — lightweight OpenGL ES 3 loader and context wrapper.
+- **[khronos-egl](https://github.com/timothee-haudebourg/khronos-egl)** (*MIT / Apache-2.0*) — dynamic EGL 1.4 bindings.
+- **[libloading](https://github.com/nagisa/rust_libloading)** (*ISC*) & **[libc](https://github.com/rust-lang/libc)** (*MIT / Apache-2.0*) — dynamic library loading and Linux/Bionic syscall FFI.
+- **[Android Open Source Project (AOSP)](https://android.googlesource.com/platform/frameworks/native/)** (*Apache-2.0*) & the **`ANativeWindowCreator` community** — SurfaceFlinger compositor architecture and per-version Android 8–16+ `libgui.so` symbol research.
+- **Linux Kernel `evdev` & `uinput`** — Multi-Touch Protocol Type B and virtual touch input subsystem.
 
 ---
 

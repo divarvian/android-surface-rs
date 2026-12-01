@@ -7,7 +7,7 @@ fn main() -> Result<(), String> {
     let mut counter: u32 = 0;
 
     OverlayApp::run(OverlayConfig::default(), |ui, ctx| {
-        let rect = collapsible_window(ui, "Minimal Overlay", &mut layout, ctx, |ctx| {
+        collapsible_window(ui, "Minimal Overlay", &mut layout, ctx, |ctx| {
             ui.text(format!(
                 "Display: {}x{} ({}°)",
                 ctx.width,
@@ -22,6 +22,5 @@ fn main() -> Result<(), String> {
                 ctx.running = false;
             }
         });
-        vec![rect]
     })
 }

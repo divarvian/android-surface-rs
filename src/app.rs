@@ -2,8 +2,8 @@
 //!
 //! Encapsulates:
 //! - SurfaceFlinger `M × M` square surface + zero-lag rotation
-//! - EGL/GLES3 + Dear ImGui rendering with Android system/custom TTF fonts
-//! - `/dev/uinput` multi-touch pass-through with per-slot hit-testing
+//! - EGL/GLES3 + Dear ImGui rendering with Android system/custom TTF fonts & live themes
+//! - `/dev/uinput` multi-touch pass-through with automatic multi-window & popup hit-testing
 //! - Smart Idle FPS power throttling (with `ctx.keep_awake()` override)
 //! - Synchronous GPU RGBA8 texture creation (`ctx.create_rgba_texture(...)`)
 //! - Fullscreen background HUD helper (`ctx.hud(ui)`)
@@ -15,9 +15,12 @@ use std::time::Duration;
 use crate::frame_limiter::{FrameLimiter, IdleFpsController};
 use crate::hud::HudCanvas;
 use crate::input::{InputManager, InputMode, ScreenViewport, UiRect};
-use crate::render::{Renderer, TextureOps, UiFontConfig};
+use crate::render::{Renderer, TextureOps, ThemePreset, UiFontConfig};
 use crate::signal;
 use crate::window::{ANativeWindow, SurfaceComposerClient};
+
+const DEFAULT_HIT_PADDING_PX: f32 = 8.0;
+const EDGE_MARGIN_PX: f32 = 8.0;
 
 /// Configuration for launching an [`OverlayApp`].
 #[derive(Debug, Clone)]
@@ -37,6 +40,8 @@ pub struct OverlayConfig {
     pub hide_from_record: bool,
     /// UI font configuration (defaults to Android system `Roboto-Regular.ttf`).
     pub font: UiFontConfig,
+    /// Initial color theme preset (can also be changed live via `ctx.theme`).
+    pub theme: ThemePreset,
 }
 
 impl Default for OverlayConfig {
@@ -49,14 +54,13 @@ impl Default for OverlayConfig {
             streamer_mode: true,
             hide_from_record: false,
             font: UiFontConfig::default(),
+            theme: ThemePreset::default(),
         }
     }
 }
 
-/// Per-frame state and GPU texture operations passed to the user's UI callback.
-///
-/// Mutating `running`, `target_fps`, `idle_fps`, `streamer_mode`, or
-/// `hide_from_record` takes effect automatically.
+/// Per-frame state, auto hit-rect collector, and GPU texture operations passed
+/// to the user's UI callback.
 pub struct FrameContext<'a> {
     /// Active visible screen width in pixels (updates on rotation).
     pub width: i32,
@@ -76,6 +80,8 @@ pub struct FrameContext<'a> {
     pub effective_fps: u32,
     /// `true` while power-saving idle throttling is active.
     pub is_idle: bool,
+    /// Number of interactive UI hit rectangles published on the previous frame.
+    pub last_hit_rect_count: usize,
 
     // Live mutable controls
     /// Set to `false` to exit the overlay loop cleanly.
@@ -88,8 +94,11 @@ pub struct FrameContext<'a> {
     pub streamer_mode: bool,
     /// Live toggle for `FLAG_SECURE` (`0x80`).
     pub hide_from_record: bool,
+    /// Live color theme preset (mutating updates ImGui colors immediately on next frame).
+    pub theme: ThemePreset,
 
     keep_awake_requested: bool,
+    hit_rects: Vec<UiRect>,
     textures: TextureOps<'a>,
 }
 
@@ -101,6 +110,23 @@ impl<'a> FrameContext<'a> {
     /// Prevent Smart Idle FPS throttling for real-time HUDs / animations.
     pub fn keep_awake(&mut self) {
         self.keep_awake_requested = true;
+    }
+
+    /// Register a screen-space rectangle as interactive UI so touches inside it
+    /// are routed to ImGui instead of passing through to `/dev/uinput`.
+    pub fn register_hit_rect(&mut self, rect: UiRect) {
+        self.hit_rects.push(rect);
+    }
+
+    /// Register the currently active ImGui window, popup, combo dropdown, or modal
+    /// as an interactive UI hit-test region (with comfortable touch padding).
+    pub fn register_current_window(&mut self, ui: &imgui::Ui) {
+        let pos = ui.window_pos();
+        let size = ui.window_size();
+        if size[0] > 0.0 && size[1] > 0.0 {
+            self.hit_rects
+                .push(UiRect::new(pos[0], pos[1], size[0], size[1]).expanded(DEFAULT_HIT_PADDING_PX));
+        }
     }
 
     /// Open a fullscreen background [`HudCanvas`] automatically clipped to `[0..width, 0..height]`.
@@ -160,11 +186,32 @@ pub struct WindowLayoutState {
     pub size: [f32; 2],
     pub is_collapsed: bool,
     initialized: bool,
+    force_apply_once: bool,
 }
 
-/// Render a collapsible floating ImGui window (without a close `X` button) that
-/// auto-clamps on screen rotation and ALWAYS returns its exact live [`UiRect`]
-/// — even while collapsed — so touch hit-testing stays accurate.
+impl WindowLayoutState {
+    /// Create a layout state pre-seeded with a saved `(pos, size)` (clamped automatically
+    /// to screen bounds on the first rendered frame).
+    pub fn with_initial(pos: [f32; 2], size: [f32; 2]) -> Self {
+        Self {
+            pos,
+            size,
+            is_collapsed: false,
+            initialized: size[0] >= 200.0 && size[1] >= 120.0,
+            force_apply_once: size[0] >= 200.0 && size[1] >= 120.0,
+        }
+    }
+
+    /// Reset position/size back to responsive defaults on the next frame.
+    pub fn reset(&mut self) {
+        self.initialized = false;
+        self.force_apply_once = true;
+    }
+}
+
+/// Render a collapsible floating ImGui window (without a close `X` button) that:
+/// - auto-clamps on screen rotation
+/// - automatically registers its live [`UiRect`] into `ctx` (even when collapsed!)
 pub fn collapsible_window<F>(
     _ui: &imgui::Ui,
     title: &str,
@@ -175,9 +222,6 @@ pub fn collapsible_window<F>(
 where
     F: FnOnce(&mut FrameContext<'_>),
 {
-    const HIT_PADDING_PX: f32 = 8.0;
-    const EDGE_MARGIN_PX: f32 = 8.0;
-
     let sw = ctx.width.max(1) as f32;
     let sh = ctx.height.max(1) as f32;
 
@@ -199,7 +243,8 @@ where
         layout.initialized = true;
     }
 
-    let cond = if ctx.rotated_this_frame {
+    let cond = if ctx.rotated_this_frame || layout.force_apply_once {
+        layout.force_apply_once = false;
         layout.size = [
             layout.size[0].clamp(300.0, max_w),
             layout.size[1].clamp(200.0, max_h),
@@ -212,7 +257,7 @@ where
 
     let c_title = CString::new(title).unwrap_or_else(|_| CString::new("Overlay").unwrap());
 
-    unsafe {
+    let rect = unsafe {
         imgui::sys::igSetNextWindowPos(
             imgui::sys::ImVec2 {
                 x: layout.pos[0],
@@ -251,8 +296,41 @@ where
 
         imgui::sys::igEnd();
 
-        UiRect::new(win_pos.x, win_pos.y, win_size.x, win_size.y).expanded(HIT_PADDING_PX)
+        UiRect::new(win_pos.x, win_pos.y, win_size.x, win_size.y).expanded(DEFAULT_HIT_PADDING_PX)
+    };
+
+    ctx.register_hit_rect(rect);
+    rect
+}
+
+/// Render an ImGui ComboBox whose dropdown popup automatically registers its
+/// screen rectangle with `ctx`, ensuring dropdown items outside the parent window
+/// receive touch input cleanly without bleed-through.
+pub fn combo_box<F>(
+    ui: &imgui::Ui,
+    ctx: &mut FrameContext<'_>,
+    label: &str,
+    preview_value: &str,
+    build_items: F,
+) where
+    F: FnOnce(&mut FrameContext<'_>),
+{
+    if let Some(_token) = ui.begin_combo(label, preview_value) {
+        ctx.register_current_window(ui);
+        build_items(ctx);
     }
+}
+
+/// Render an ImGui popup whose active screen rectangle automatically registers
+/// with `ctx` for clean touch hit-testing.
+pub fn popup<F>(ui: &imgui::Ui, ctx: &mut FrameContext<'_>, id: &str, build_body: F)
+where
+    F: FnOnce(&mut FrameContext<'_>),
+{
+    ui.popup(id, || {
+        ctx.register_current_window(ui);
+        build_body(ctx);
+    });
 }
 
 /// Runner for a floating Android ImGui overlay.
@@ -262,12 +340,12 @@ impl OverlayApp {
     /// Initialize SurfaceFlinger, EGL/GLES3/ImGui, and touch input, then run the
     /// render loop until `ctx.running` is set to `false` or `SIGINT`/`SIGTERM` arrives.
     ///
-    /// `on_frame` must return the list of screen-space [`UiRect`]s representing
-    /// interactive overlay windows so the touch thread can intercept only UI touches
-    /// and pass all other multi-touch gestures through to `/dev/uinput`.
+    /// Windows drawn via [`collapsible_window`], [`combo_box`], [`popup`], or
+    /// [`FrameContext::register_current_window`] automatically register their touch
+    /// hit-test regions for `/dev/uinput` pass-through.
     pub fn run<F>(config: OverlayConfig, mut on_frame: F) -> Result<(), String>
     where
-        F: FnMut(&imgui::Ui, &mut FrameContext<'_>) -> Vec<UiRect>,
+        F: FnMut(&imgui::Ui, &mut FrameContext<'_>),
     {
         signal::install_signal_handlers();
         crate::log_i!(
@@ -300,6 +378,7 @@ impl OverlayApp {
 
         let mut applied_hide = config.streamer_mode;
         let mut applied_secure = config.hide_from_record;
+        let mut applied_theme = config.theme;
 
         let mut native_window = composer.create_surface(
             &config.surface_name,
@@ -317,6 +396,7 @@ impl OverlayApp {
                     return Err(e);
                 }
             };
+        renderer.apply_theme(applied_theme);
         let active_font = renderer.active_font_name().to_string();
 
         let initial_viewport = ScreenViewport {
@@ -345,6 +425,8 @@ impl OverlayApp {
         let mut idle_fps = config.idle_fps;
         let mut streamer_mode = applied_hide;
         let mut hide_from_record = applied_secure;
+        let mut theme = applied_theme;
+        let mut last_hit_rect_count = 0usize;
 
         let mut idle_ctrl = IdleFpsController::new(config.idle_timeout);
         let mut last_ui_seq = input_mgr.ui_activity_seq();
@@ -404,6 +486,13 @@ impl OverlayApp {
                 }
             }
 
+            // Live theme preset switching (zero layout rescaling).
+            if theme != applied_theme {
+                applied_theme = theme;
+                renderer.apply_theme(applied_theme);
+                idle_ctrl.wake();
+            }
+
             // Live privacy flag toggles (reuse EGLContext, textures, & ImGui state).
             if streamer_mode != applied_hide || hide_from_record != applied_secure {
                 applied_hide = streamer_mode;
@@ -449,26 +538,31 @@ impl OverlayApp {
                     active_font: &active_font,
                     effective_fps,
                     is_idle,
+                    last_hit_rect_count,
                     running,
                     target_fps,
                     idle_fps,
                     streamer_mode,
                     hide_from_record,
+                    theme,
                     keep_awake_requested: false,
+                    hit_rects: Vec::with_capacity(4),
                     textures: tex_ops,
                 };
 
-                let rects = on_frame(ui, &mut ctx);
+                on_frame(ui, &mut ctx);
 
                 running = ctx.running;
                 target_fps = ctx.target_fps.max(1);
                 idle_fps = ctx.idle_fps;
                 streamer_mode = ctx.streamer_mode;
                 hide_from_record = ctx.hide_from_record;
+                theme = ctx.theme;
 
-                (rects, ctx.keep_awake_requested)
+                (ctx.hit_rects, ctx.keep_awake_requested)
             });
 
+            last_hit_rect_count = ui_rects.len();
             input_mgr.set_overlay_state(
                 ScreenViewport {
                     orientation,

@@ -7,15 +7,11 @@
 //!   surface sized to `max(width, height)`. Rotating portrait ↔ landscape requires
 //!   zero surface teardown and zero frame lag.
 //! - **Multi-Touch `/dev/uinput` Pass-Through**: grabs physical touch devices once,
-//!   hit-tests active UI rects directly in the input thread, and forwards all
-//!   non-UI multi-touch gestures cleanly to Android's InputReader (with automatic
-//!   passive fallback if `/dev/uinput` is unavailable).
-//! - **Crisp System / Custom TTF Fonts**: auto-loads `/system/fonts/Roboto-Regular.ttf`
-//!   (0 KB binary bloat) or user-supplied TTF files/bytes.
-//! - **Smart Idle FPS**: automatically drops to power-saving FPS when untouched,
-//!   with instant wake on touch, rotation, or [`FrameContext::keep_awake`].
-//! - **RGBA8 Texture API & Fullscreen [`HudCanvas`]**: synchronous GPU texture
-//!   uploads and clipped background HUD drawing primitives.
+//!   auto-collects hit rectangles for all windows, popups, and combo dropdowns,
+//!   and forwards all non-UI multi-touch gestures cleanly to Android's InputReader.
+//! - **Crisp System / Custom TTF Fonts & Live Themes**: auto-loads Android's system
+//!   `Roboto-Regular.ttf` (0 KB bloat) and supports live [`ThemePreset`] switching.
+//! - **Smart Idle FPS, Zero-Dep Config Persistence, RGBA8 Textures & [`HudCanvas`]**.
 //!
 //! ## Quick Start
 //! ```no_run
@@ -27,13 +23,12 @@
 //!         let hud = ctx.hud(ui);
 //!         hud.fps_badge(ui, [20.0, 40.0], ui.io().framerate, ctx.is_idle);
 //!
-//!         let rect = collapsible_window(ui, "Hello Android", &mut layout, ctx, |ctx| {
+//!         collapsible_window(ui, "Hello Android", &mut layout, ctx, |ctx| {
 //!             ui.text(format!("Screen: {}x{}", ctx.width, ctx.height));
 //!             if ui.button("Exit") {
 //!                 ctx.running = false;
 //!             }
 //!         });
-//!         vec![rect]
 //!     })
 //! }
 //! ```
@@ -41,6 +36,7 @@
 #[macro_use]
 pub mod log;
 pub mod app;
+pub mod config;
 pub mod frame_limiter;
 pub mod hud;
 pub mod input;
@@ -49,12 +45,13 @@ pub mod signal;
 pub mod window;
 
 pub use app::{
-    clamp_pos_to_screen, collapsible_window, FrameContext, OverlayApp, OverlayConfig,
-    WindowLayoutState,
+    clamp_pos_to_screen, collapsible_window, combo_box, popup, FrameContext, OverlayApp,
+    OverlayConfig, WindowLayoutState,
 };
+pub use config::ConfigStore;
 pub use frame_limiter::{FrameLimiter, IdleFpsController};
 pub use hud::HudCanvas;
 pub use imgui;
 pub use input::{InputManager, InputMode, ScreenViewport, UiRect};
-pub use render::{FontSourceConfig, Renderer, TextureOps, UiFontConfig};
+pub use render::{FontSourceConfig, Renderer, TextureOps, ThemePalette, ThemePreset, UiFontConfig};
 pub use window::{ANativeWindow, DisplayInfo, SurfaceComposerClient};

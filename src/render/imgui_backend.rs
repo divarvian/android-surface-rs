@@ -9,6 +9,7 @@ use glow::HasContext;
 
 use super::egl_context::{ANativeWindow, EglContext};
 use super::texture::{TextureOps, TextureStore};
+use super::theme::{apply_colors, apply_layout, ThemePalette, ThemePreset};
 
 /// Candidate Android system fonts searched by [`FontSourceConfig::SystemDefault`].
 const ANDROID_SYSTEM_FONTS: &[&str] = &[
@@ -99,7 +100,8 @@ impl Renderer {
             };
         }
 
-        apply_dark_violet_theme(imgui.style_mut(), scale_factor);
+        apply_layout(imgui.style_mut(), scale_factor);
+        apply_colors(imgui.style_mut(), &ThemePreset::default().palette());
 
         let glow_renderer = imgui_glow_renderer::AutoRenderer::initialize(gl, &mut imgui)
             .map_err(|e| format!("AutoRenderer init failed: {}", e))?;
@@ -129,6 +131,16 @@ impl Renderer {
     /// Name/description of the active loaded font (shown in Debug diagnostics).
     pub fn active_font_name(&self) -> &str {
         &self.active_font_name
+    }
+
+    /// Switch the ImGui color theme live at runtime (does not alter layout scaling).
+    pub fn apply_theme(&mut self, preset: ThemePreset) {
+        apply_colors(self.imgui.style_mut(), &preset.palette());
+    }
+
+    /// Apply a custom [`ThemePalette`] live at runtime.
+    pub fn apply_theme_palette(&mut self, palette: &ThemePalette) {
+        apply_colors(self.imgui.style_mut(), palette);
     }
 
     /// Create a new RGBA8 GPU texture directly on the renderer.
@@ -321,82 +333,6 @@ fn load_first_available_system_font(candidates: &[&str]) -> Option<(Vec<u8>, Str
         }
     }
     None
-}
-
-fn apply_dark_violet_theme(style: &mut imgui::Style, scale_factor: f32) {
-    style.scale_all_sizes(scale_factor);
-
-    style.window_rounding = 12.0 * scale_factor;
-    style.frame_rounding = 6.0 * scale_factor;
-    style.popup_rounding = 6.0 * scale_factor;
-    style.scrollbar_rounding = 12.0 * scale_factor;
-    style.grab_rounding = 6.0 * scale_factor;
-    style.tab_rounding = 6.0 * scale_factor;
-
-    style.frame_padding = [10.0 * scale_factor, 8.0 * scale_factor];
-    style.touch_extra_padding = [6.0 * scale_factor, 6.0 * scale_factor];
-    style.item_spacing = [10.0 * scale_factor, 10.0 * scale_factor];
-    style.window_padding = [16.0 * scale_factor, 16.0 * scale_factor];
-    style.indent_spacing = 20.0 * scale_factor;
-    style.scrollbar_size = 16.0 * scale_factor;
-    style.grab_min_size = 12.0 * scale_factor;
-    style.tab_min_width_for_close_button = 0.0;
-
-    let bg_color = [0.08, 0.08, 0.10, 0.95];
-    let frame_color = [0.14, 0.14, 0.18, 1.00];
-    let frame_hover_color = [0.20, 0.20, 0.26, 1.00];
-    let accent_color = [0.55, 0.35, 0.95, 1.00];
-    let accent_hover_color = [0.65, 0.45, 1.00, 1.00];
-    let accent_active_color = [0.45, 0.25, 0.85, 1.00];
-
-    style[imgui::StyleColor::Text] = [0.95, 0.95, 0.95, 1.00];
-    style[imgui::StyleColor::TextDisabled] = [0.50, 0.50, 0.50, 1.00];
-    style[imgui::StyleColor::WindowBg] = bg_color;
-    style[imgui::StyleColor::ChildBg] = [0.00, 0.00, 0.00, 0.00];
-    style[imgui::StyleColor::PopupBg] = [0.12, 0.12, 0.14, 0.95];
-    style[imgui::StyleColor::Border] = [0.25, 0.25, 0.30, 0.50];
-    style[imgui::StyleColor::BorderShadow] = [0.00, 0.00, 0.00, 0.00];
-    style[imgui::StyleColor::FrameBg] = frame_color;
-    style[imgui::StyleColor::FrameBgHovered] = frame_hover_color;
-    style[imgui::StyleColor::FrameBgActive] = frame_hover_color;
-    style[imgui::StyleColor::TitleBg] = bg_color;
-    style[imgui::StyleColor::TitleBgActive] = bg_color;
-    style[imgui::StyleColor::TitleBgCollapsed] = bg_color;
-    style[imgui::StyleColor::MenuBarBg] = [0.10, 0.10, 0.12, 1.00];
-    style[imgui::StyleColor::ScrollbarBg] = [0.02, 0.02, 0.02, 0.00];
-    style[imgui::StyleColor::ScrollbarGrab] = [0.30, 0.30, 0.35, 1.00];
-    style[imgui::StyleColor::ScrollbarGrabHovered] = [0.40, 0.40, 0.45, 1.00];
-    style[imgui::StyleColor::ScrollbarGrabActive] = [0.50, 0.50, 0.55, 1.00];
-    style[imgui::StyleColor::CheckMark] = accent_color;
-    style[imgui::StyleColor::SliderGrab] = accent_color;
-    style[imgui::StyleColor::SliderGrabActive] = accent_active_color;
-    style[imgui::StyleColor::Button] = frame_color;
-    style[imgui::StyleColor::ButtonHovered] = frame_hover_color;
-    style[imgui::StyleColor::ButtonActive] = accent_active_color;
-    style[imgui::StyleColor::Header] = frame_color;
-    style[imgui::StyleColor::HeaderHovered] = frame_hover_color;
-    style[imgui::StyleColor::HeaderActive] = accent_active_color;
-    style[imgui::StyleColor::Separator] = [0.25, 0.25, 0.30, 0.50];
-    style[imgui::StyleColor::SeparatorHovered] = accent_hover_color;
-    style[imgui::StyleColor::SeparatorActive] = accent_active_color;
-    style[imgui::StyleColor::ResizeGrip] = [0.26, 0.59, 0.98, 0.25];
-    style[imgui::StyleColor::ResizeGripHovered] = [0.26, 0.59, 0.98, 0.67];
-    style[imgui::StyleColor::ResizeGripActive] = [0.26, 0.59, 0.98, 0.95];
-
-    style[imgui::StyleColor::Tab] = [0.11, 0.11, 0.14, 1.0];
-    style[imgui::StyleColor::TabHovered] = frame_hover_color;
-    style[imgui::StyleColor::TabActive] = accent_color;
-    style[imgui::StyleColor::TabUnfocused] = [0.09, 0.09, 0.12, 1.0];
-    style[imgui::StyleColor::TabUnfocusedActive] = [0.25, 0.15, 0.45, 1.0];
-
-    style[imgui::StyleColor::PlotLines] = accent_color;
-    style[imgui::StyleColor::PlotLinesHovered] = accent_hover_color;
-    style[imgui::StyleColor::PlotHistogram] = accent_color;
-    style[imgui::StyleColor::PlotHistogramHovered] = accent_hover_color;
-    style[imgui::StyleColor::TextSelectedBg] =
-        [accent_color[0], accent_color[1], accent_color[2], 0.35];
-    style[imgui::StyleColor::DragDropTarget] = [1.00, 1.00, 0.00, 0.90];
-    style[imgui::StyleColor::NavHighlight] = accent_color;
 }
 
 fn get_time_sec() -> f64 {
