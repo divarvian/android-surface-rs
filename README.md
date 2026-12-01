@@ -8,15 +8,11 @@ An Android floating Dear ImGui overlay library and standalone binary written in 
 
 It connects directly to Android's SurfaceFlinger (`libgui.so` / `libutils.so`), renders with EGL 1.4 and OpenGL ES 3 (`glow`), and routes multi-touch input through `/dev/uinput` without an APK or Java SDK.
 
-## Screenshots
+## Screenshot
 
-> Add on-device captures under `docs/screenshots/` to show portrait, landscape, collapsed title bar, and theme presets.
->
-> <!--
-> | Portrait | Landscape | Collapsed & HUD |
-> | :---: | :---: | :---: |
-> | ![Portrait](docs/screenshots/portrait.png) | ![Landscape](docs/screenshots/landscape.png) | ![Collapsed](docs/screenshots/collapsed.png) |
-> -->
+<p align="center">
+  <img src="docs/screenshots/potrait.png" alt="android-surface overlay in portrait mode" width="280" />
+</p>
 
 ## Features
 
