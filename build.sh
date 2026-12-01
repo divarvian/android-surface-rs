@@ -1,27 +1,39 @@
 #!/usr/bin/env bash
-# android-surface-rs — Android aarch64 cross-compile build script
-# Usage: ./build.sh [--debug|--release] [--upx|--no-upx]
+# android-surface-rs — Android arm64 / armv7 cross-compile build script
+# Usage: ./build.sh [--arch arm64|armv7] [--debug|--release] [--upx|--no-upx]
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ARCH="arm64"
 MODE="release"
 DO_UPX=0
 
-for arg in "$@"; do
-  case "$arg" in
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --arch)
+      shift
+      ARCH="${1:-}"
+      if [ "$ARCH" != "arm64" ] && [ "$ARCH" != "armv7" ]; then
+        echo "[ERROR] Unsupported --arch: '$ARCH' (expected: arm64 or armv7)"
+        exit 1
+      fi ;;
+    --arm64)    ARCH="arm64" ;;
+    --armv7)    ARCH="armv7" ;;
     --debug)    MODE="debug" ;;
     --release)  MODE="release" ;;
     --upx)      DO_UPX=1 ;;
     --no-upx)   DO_UPX=0 ;;
     -h|--help)
-      echo "Usage: $0 [--debug|--release] [--upx|--no-upx]"
+      echo "Usage: $0 [--arch arm64|armv7] [--debug|--release] [--upx|--no-upx]"
+      echo "  --arch     Target architecture: arm64 (aarch64, default) or armv7 (32-bit ARM)"
       echo "  --release  Build optimized release binary (default)"
       echo "  --debug    Build debug binary with log_d! diagnostics enabled"
       echo "  --upx      Compress release binary with UPX -9 (opt-in; off by default for Android 12+ safety)"
       echo "  --no-upx   Disable UPX compression (default)"
       exit 0 ;;
-    *) echo "[ERROR] Unknown arg: $arg"; exit 1 ;;
+    *) echo "[ERROR] Unknown arg: $1"; exit 1 ;;
   esac
+  shift
 done
 
 # ── NDK Detection ──────────────────────────────────────────────────────
@@ -50,17 +62,35 @@ echo "[INFO] Using NDK: $NDK"
 
 # ── Toolchain paths ───────────────────────────────────────────────────
 API_LEVEL=29
-TARGET="aarch64-linux-android"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
-
 if [ ! -d "$TOOLCHAIN" ]; then
   echo "[ERROR] NDK toolchain not found at: $TOOLCHAIN"
   exit 1
 fi
 
-CLANG="$TOOLCHAIN/bin/${TARGET}${API_LEVEL}-clang"
-CLANGXX="$TOOLCHAIN/bin/${TARGET}${API_LEVEL}-clang++"
 AR="$TOOLCHAIN/bin/llvm-ar"
+
+if [ "$ARCH" = "arm64" ]; then
+  TARGET="aarch64-linux-android"
+  CLANG_TRIPLE="aarch64-linux-android${API_LEVEL}"
+  CLANG="$TOOLCHAIN/bin/${CLANG_TRIPLE}-clang"
+  CLANGXX="$TOOLCHAIN/bin/${CLANG_TRIPLE}-clang++"
+  export CC_aarch64_linux_android="$CLANG"
+  export CXX_aarch64_linux_android="$CLANGXX"
+  export AR_aarch64_linux_android="$AR"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
+  export CXXFLAGS_aarch64_linux_android="--target=${CLANG_TRIPLE}"
+else
+  TARGET="armv7-linux-androideabi"
+  CLANG_TRIPLE="armv7a-linux-androideabi${API_LEVEL}"
+  CLANG="$TOOLCHAIN/bin/${CLANG_TRIPLE}-clang"
+  CLANGXX="$TOOLCHAIN/bin/${CLANG_TRIPLE}-clang++"
+  export CC_armv7_linux_androideabi="$CLANG"
+  export CXX_armv7_linux_androideabi="$CLANGXX"
+  export AR_armv7_linux_androideabi="$AR"
+  export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CLANG"
+  export CXXFLAGS_armv7_linux_androideabi="--target=${CLANG_TRIPLE}"
+fi
 
 if [ ! -f "$CLANG" ]; then
   echo "[ERROR] Clang not found: $CLANG"
@@ -73,15 +103,7 @@ if ! rustup target list --installed | grep -q "$TARGET"; then
   rustup target add "$TARGET"
 fi
 
-# ── Environment for cc/cxx crate and cargo linker ─────────────────────
-export CC_aarch64_linux_android="$CLANG"
-export CXX_aarch64_linux_android="$CLANGXX"
-export AR_aarch64_linux_android="$AR"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
-
-# For imgui-sys C++ compilation
-export CXXFLAGS_aarch64_linux_android="--target=${TARGET}${API_LEVEL}"
-
+echo "[INFO] Arch = $ARCH ($TARGET)"
 echo "[INFO] CC   = $CLANG"
 echo "[INFO] CXX  = $CLANGXX"
 echo "[INFO] AR   = $AR"

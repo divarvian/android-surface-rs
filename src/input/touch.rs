@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use super::coords::{
     hit_test_rects, raw_to_screen, scale_raw_to_virtual, ScreenViewport, TouchAxisBounds, UiRect,
 };
+use super::injector::{InjectionEngine, TouchInjector, PHYSICAL_VIRTUAL_SLOTS};
 use super::uinput::{
     eviocgabs, eviocgbit, ioctl_req, InputAbsinfo, InputEvent, VirtualFinger, VirtualTouch,
     ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_SLOT, ABS_MT_TOUCH_MAJOR, ABS_MT_TRACKING_ID,
@@ -186,7 +187,9 @@ pub struct InputManager {
     overlay_state: Arc<Mutex<OverlayHitState>>,
     ui_pointer: Arc<Mutex<UiPointerState>>,
     ui_activity_seq: Arc<AtomicU64>,
+    injector: TouchInjector,
     shutdown_fd: [RawFd; 2],
+    inject_wake_fd: [RawFd; 2],
     pointer_phase: PointerPhase,
 }
 
@@ -206,7 +209,9 @@ impl InputManager {
             })),
             ui_pointer: Arc::new(Mutex::new(UiPointerState::default())),
             ui_activity_seq: Arc::new(AtomicU64::new(0)),
+            injector: TouchInjector::disabled(),
             shutdown_fd: [-1, -1],
+            inject_wake_fd: [-1, -1],
             pointer_phase: PointerPhase::Idle,
         }
     }
@@ -291,12 +296,28 @@ impl InputManager {
         }
 
         let mut shutdown_fd = [-1, -1];
+        let mut inject_wake_fd = [-1, -1];
         unsafe {
             if libc::pipe(shutdown_fd.as_mut_ptr()) < 0 {
                 for dev in &devices {
                     libc::close(dev.fd);
                 }
                 return Err("Failed to create shutdown pipe".into());
+            }
+            if libc::pipe(inject_wake_fd.as_mut_ptr()) < 0 {
+                libc::close(shutdown_fd[0]);
+                libc::close(shutdown_fd[1]);
+                for dev in &devices {
+                    libc::close(dev.fd);
+                }
+                return Err("Failed to create injector wakeup pipe".into());
+            }
+            // Non-blocking read/write ends so draining or signaling never stalls
+            for &fd in &inject_wake_fd {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
             }
         }
 
@@ -340,6 +361,9 @@ impl InputManager {
             }
         };
 
+        let injector =
+            TouchInjector::new(mode == InputMode::UinputPassthrough, inject_wake_fd[1]);
+
         Ok(Self {
             devices,
             grabbed_fds,
@@ -353,13 +377,20 @@ impl InputManager {
             })),
             ui_pointer: Arc::new(Mutex::new(UiPointerState::default())),
             ui_activity_seq: Arc::new(AtomicU64::new(0)),
+            injector,
             shutdown_fd,
+            inject_wake_fd,
             pointer_phase: PointerPhase::Idle,
         })
     }
 
     pub fn mode(&self) -> InputMode {
         self.mode
+    }
+
+    /// Obtain a cloneable handle for non-blocking touch injection over `/dev/uinput`.
+    pub fn injector(&self) -> TouchInjector {
+        self.injector.clone()
     }
 
     /// Monotonic counter incremented whenever a UI touch event is processed.
@@ -401,16 +432,23 @@ impl InputManager {
         let overlay_state = self.overlay_state.clone();
         let ui_pointer = self.ui_pointer.clone();
         let ui_activity_seq = self.ui_activity_seq.clone();
+        let injector = self.injector.clone();
         let devices = self.devices.clone();
         let shutdown_read_fd = self.shutdown_fd[0];
+        let inject_wake_read_fd = self.inject_wake_fd[0];
         let mode = self.mode;
         // Move VirtualTouch into the reader thread so it's owned exclusively without lock contention.
         let mut virtual_touch = self.virtual_touch.take();
 
         self.reader_thread = Some(std::thread::spawn(move || {
-            let mut poll_fds = Vec::with_capacity(1 + devices.len());
+            let mut poll_fds = Vec::with_capacity(2 + devices.len());
             poll_fds.push(libc::pollfd {
                 fd: shutdown_read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            poll_fds.push(libc::pollfd {
+                fd: inject_wake_read_fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -426,11 +464,23 @@ impl InputManager {
                 (0..devices.len()).map(|_| DeviceSlots::default()).collect();
             let mut read_buf = [InputEvent::default(); READ_BATCH_SIZE];
             let mut next_virtual_tid: i32 = 1;
-            let mut virt_slot_in_use = [false; MAX_VIRTUAL_SLOTS];
+            let mut virt_slot_in_use = [false; PHYSICAL_VIRTUAL_SLOTS];
+            let mut injection_engine = InjectionEngine::default();
+            let mut pending_cmds = Vec::with_capacity(8);
 
             while running.load(Ordering::SeqCst) {
+                let poll_timeout_ms = if injection_engine.has_timed_gesture() {
+                    8 // ~120 Hz smooth interpolation during active tap/swipe
+                } else {
+                    -1 // 0% CPU sleep when idle
+                };
+
                 let ret = unsafe {
-                    libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, -1)
+                    libc::poll(
+                        poll_fds.as_mut_ptr(),
+                        poll_fds.len() as libc::nfds_t,
+                        poll_timeout_ms,
+                    )
                 };
 
                 if ret < 0 {
@@ -446,10 +496,36 @@ impl InputManager {
                     break; // Clean shutdown requested via pipe
                 }
 
+                let mut inject_dirty = false;
+                if (poll_fds[1].revents & libc::POLLIN) != 0 {
+                    // Drain wakeup pipe bytes
+                    let mut drain = [0u8; 64];
+                    loop {
+                        let n = unsafe {
+                            libc::read(
+                                inject_wake_read_fd,
+                                drain.as_mut_ptr() as *mut libc::c_void,
+                                drain.len(),
+                            )
+                        };
+                        if n <= 0 {
+                            break;
+                        }
+                    }
+                    pending_cmds.clear();
+                    injector.drain_commands(&mut pending_cmds);
+                    if injection_engine.apply_commands(&pending_cmds, std::time::Instant::now()) {
+                        inject_dirty = true;
+                    }
+                } else if ret == 0 && injection_engine.has_timed_gesture() {
+                    // Timed tick for active tap/swipe
+                    inject_dirty = true;
+                }
+
                 let mut sync_needed = false;
 
                 for (dev_idx, dev) in devices.iter().enumerate() {
-                    let revents = poll_fds[dev_idx + 1].revents;
+                    let revents = poll_fds[dev_idx + 2].revents;
                     if (revents & libc::POLLIN) == 0 {
                         continue;
                     }
@@ -524,7 +600,7 @@ impl InputManager {
                     }
                 }
 
-                if !sync_needed {
+                if !sync_needed && !inject_dirty {
                     continue;
                 }
 
@@ -607,26 +683,35 @@ impl InputManager {
                     }
                 }
 
-                // Publish UI pointer state (latch new presses so fast taps are never dropped)
-                if let Ok(mut ptr) = ui_pointer.lock() {
-                    if let Some((sx, sy)) = ui_touch {
-                        if !ptr.down {
-                            ptr.pending_press = Some((sx, sy));
-                        }
-                        ptr.x = sx;
-                        ptr.y = sy;
-                        ptr.down = true;
-                        ui_activity_seq.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        if ptr.down {
+                // Publish UI pointer state only on physical SYN_REPORT
+                if sync_needed {
+                    if let Ok(mut ptr) = ui_pointer.lock() {
+                        if let Some((sx, sy)) = ui_touch {
+                            if !ptr.down {
+                                ptr.pending_press = Some((sx, sy));
+                            }
+                            ptr.x = sx;
+                            ptr.y = sy;
+                            ptr.down = true;
                             ui_activity_seq.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            if ptr.down {
+                                ui_activity_seq.fetch_add(1, Ordering::Relaxed);
+                            }
+                            ptr.down = false;
                         }
-                        ptr.down = false;
                     }
                 }
 
-                // Flush all non-UI multi-touch fingers to `/dev/uinput`
+                // Merge injected fingers into dedicated slots 8..10 and flush to `/dev/uinput`
                 if let Some(ref mut vt) = virtual_touch {
+                    let _ = injection_engine.step_into(
+                        std::time::Instant::now(),
+                        viewport,
+                        vt.max_x(),
+                        vt.max_y(),
+                        &mut virt_fingers,
+                    );
                     vt.sync_fingers(&virt_fingers);
                 }
             }
@@ -665,6 +750,8 @@ impl InputManager {
     /// Idempotent cleanup: stops reader thread, destroys `/dev/uinput`, releases all
     /// `EVIOCGRAB`s, and closes every open file descriptor (even if `start()` was never called).
     pub fn shutdown(&mut self) {
+        self.injector.disable();
+
         if self.running.swap(false, Ordering::SeqCst) {
             if self.shutdown_fd[1] >= 0 {
                 unsafe {
@@ -695,6 +782,15 @@ impl InputManager {
         }
 
         for fd in &mut self.shutdown_fd {
+            if *fd >= 0 {
+                unsafe {
+                    libc::close(*fd);
+                }
+                *fd = -1;
+            }
+        }
+
+        for fd in &mut self.inject_wake_fd {
             if *fd >= 0 {
                 unsafe {
                     libc::close(*fd);

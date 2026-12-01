@@ -178,6 +178,8 @@ type FnTransactionCtor = unsafe extern "C" fn(*mut c_void);
 type FnTransactionDtor = unsafe extern "C" fn(*mut c_void);
 type FnTransactionSetLayer =
     unsafe extern "C" fn(*mut c_void, *const StrongPointer, i32) -> *mut c_void;
+type FnTransactionSetFlags =
+    unsafe extern "C" fn(*mut c_void, *const StrongPointer, u32, u32) -> *mut c_void;
 type FnTransactionSetTrustedOverlay =
     unsafe extern "C" fn(*mut c_void, *const StrongPointer, bool) -> *mut c_void;
 type FnTransactionApply2 = unsafe extern "C" fn(*mut c_void, bool, bool) -> i32;
@@ -248,6 +250,7 @@ struct Functionals {
     transaction_ctor: Option<FnTransactionCtor>,
     transaction_dtor: Option<FnTransactionDtor>,
     transaction_set_layer: Option<FnTransactionSetLayer>,
+    transaction_set_flags: Option<FnTransactionSetFlags>,
     transaction_set_trusted_overlay: Option<FnTransactionSetTrustedOverlay>,
     transaction_apply_2arg: Option<FnTransactionApply2>,
     transaction_apply_1arg: Option<FnTransactionApply1>,
@@ -354,6 +357,10 @@ impl Functionals {
             transaction_set_layer: Self::resolve(
                 &libgui,
                 b"_ZN7android21SurfaceComposerClient11Transaction8setLayerERKNS_2spINS_14SurfaceControlEEEi\0",
+            ),
+            transaction_set_flags: Self::resolve(
+                &libgui,
+                b"_ZN7android21SurfaceComposerClient11Transaction8setFlagsERKNS_2spINS_14SurfaceControlEEEjj\0",
             ),
             transaction_set_trusted_overlay: Self::resolve(
                 &libgui,
@@ -825,6 +832,86 @@ impl SurfaceComposerClient {
                 },
             })
         }
+    }
+
+    /// Live-update surface privacy flags (`FLAG_SECURE` = `0x80`, skip-screenshot = `0x40`)
+    /// via `SurfaceComposerClient::Transaction::setFlags` without recreating the surface.
+    ///
+    /// Supported on Android 12+. Returns `Err` if unsupported so callers can fall back to
+    /// recreating the surface and swapping `EGLSurface`.
+    pub fn set_surface_flags(
+        &mut self,
+        window: *mut ANativeWindow,
+        hide: bool,
+        secure: bool,
+    ) -> Result<(), String> {
+        let version = self.funcs.android_version;
+        if version < 12 {
+            return Err("Live Transaction::setFlags requires Android 12+".into());
+        }
+
+        let set_flags = self
+            .funcs
+            .transaction_set_flags
+            .ok_or_else(|| "Transaction::setFlags not resolved".to_string())?;
+
+        let key = window as usize;
+        let sc_raw = self
+            .surfaces
+            .get(&key)
+            .ok_or_else(|| "Unknown ANativeWindow handle".to_string())?
+            .control_raw;
+
+        if self.txn_storage.is_none() {
+            let ctor = self
+                .funcs
+                .transaction_ctor
+                .ok_or_else(|| "Transaction constructor not resolved".to_string())?;
+            let mut storage = Box::new(OpaqueStorage::zeroed());
+            unsafe { ctor(storage.as_mut_ptr()) };
+            self.txn_storage = Some(storage);
+        }
+
+        let sc_sp = StrongPointer { pointer: sc_raw };
+        let flags: u32 = if secure {
+            0x80
+        } else if hide {
+            0x40
+        } else {
+            0
+        };
+        let mask: u32 = 0x80 | 0x40;
+
+        let txn = self.txn_storage.as_mut().unwrap();
+        unsafe {
+            set_flags(txn.as_mut_ptr(), &sc_sp, flags, mask);
+        }
+
+        let rc = if version <= 12 {
+            let apply = self
+                .funcs
+                .transaction_apply_1arg
+                .ok_or_else(|| "Transaction::apply(bool) not resolved".to_string())?;
+            unsafe { apply(txn.as_mut_ptr(), false) }
+        } else {
+            let apply = self
+                .funcs
+                .transaction_apply_2arg
+                .ok_or_else(|| "Transaction::apply(bool, bool) not resolved".to_string())?;
+            unsafe { apply(txn.as_mut_ptr(), false, true) }
+        };
+
+        if rc != 0 {
+            return Err(format!("Transaction::apply failed: {}", rc));
+        }
+
+        crate::log_d!(
+            "Live Transaction::setFlags applied (hide={}, secure={}, flags=0x{:x})",
+            hide,
+            secure,
+            flags
+        );
+        Ok(())
     }
 
     /// Destroy a previously created surface cleanly without reverse pointer math.

@@ -52,6 +52,6 @@ pub use config::ConfigStore;
 pub use frame_limiter::{FrameLimiter, IdleFpsController};
 pub use hud::HudCanvas;
 pub use imgui;
-pub use input::{InputManager, InputMode, ScreenViewport, UiRect};
+pub use input::{InputManager, InputMode, ScreenViewport, TouchInjector, UiRect};
 pub use render::{FontSourceConfig, Renderer, TextureOps, ThemePalette, ThemePreset, UiFontConfig};
 pub use window::{ANativeWindow, DisplayInfo, SurfaceComposerClient};

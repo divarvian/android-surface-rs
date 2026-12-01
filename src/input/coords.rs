@@ -119,6 +119,37 @@ pub fn scale_raw_to_virtual(
     (vx, vy)
 }
 
+/// Convert rotated screen pixel coordinates `(screen_x, screen_y)` back into
+/// virtual `/dev/uinput` raw coordinates `[0..virt_max_x] x [0..virt_max_y]`.
+///
+/// Exact inverse of [`raw_to_screen`] across all 4 Android orientations (0°, 90°, 180°, 270°).
+pub fn screen_to_virtual(
+    screen_x: f32,
+    screen_y: f32,
+    viewport: ScreenViewport,
+    virt_max_x: i32,
+    virt_max_y: i32,
+) -> Option<(i32, i32)> {
+    if viewport.width <= 0 || viewport.height <= 0 || virt_max_x <= 0 || virt_max_y <= 0 {
+        return None;
+    }
+
+    let nx = (screen_x / viewport.width as f32).clamp(0.0, 1.0);
+    let ny = (screen_y / viewport.height as f32).clamp(0.0, 1.0);
+
+    let (raw_nx, raw_ny) = match viewport.orientation {
+        0 => (nx, ny),
+        1 => (1.0 - ny, nx),         // Inverse of 90° CCW
+        2 => (1.0 - nx, 1.0 - ny),   // Inverse of 180°
+        3 => (ny, 1.0 - nx),         // Inverse of 270° CCW
+        _ => (nx, ny),
+    };
+
+    let vx = (raw_nx * virt_max_x as f32).round() as i32;
+    let vy = (raw_ny * virt_max_y as f32).round() as i32;
+    Some((vx.clamp(0, virt_max_x), vy.clamp(0, virt_max_y)))
+}
+
 /// Returns `true` if `(px, py)` hits any rectangle in `rects`.
 pub fn hit_test_rects(px: f32, py: f32, rects: &[UiRect]) -> bool {
     rects.iter().any(|r| r.contains(px, py))
@@ -260,5 +291,32 @@ mod tests {
         assert!(padded.contains(95.0, 195.0));
         assert!(hit_test_rects(95.0, 195.0, &[padded]));
         assert!(!hit_test_rects(10.0, 10.0, &[padded]));
+    }
+
+    #[test]
+    fn screen_to_virtual_is_exact_inverse_of_raw_to_screen_all_orientations() {
+        let bounds = TouchAxisBounds {
+            min_x: 0,
+            max_x: 1080,
+            min_y: 0,
+            max_y: 2400,
+        };
+        let cases = [
+            (0, 1080, 2400),
+            (1, 2400, 1080),
+            (2, 1080, 2400),
+            (3, 2400, 1080),
+        ];
+        for (orientation, w, h) in cases {
+            let vp = ScreenViewport {
+                orientation,
+                width: w,
+                height: h,
+            };
+            let (sx, sy) = raw_to_screen(324, 1680, bounds, vp).unwrap();
+            let (vx, vy) = screen_to_virtual(sx, sy, vp, 1080, 2400).unwrap();
+            assert!((vx - 324).abs() <= 1, "orientation {} vx={}", orientation, vx);
+            assert!((vy - 1680).abs() <= 1, "orientation {} vy={}", orientation, vy);
+        }
     }
 }

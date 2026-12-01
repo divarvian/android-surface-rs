@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::frame_limiter::{FrameLimiter, IdleFpsController};
 use crate::hud::HudCanvas;
-use crate::input::{InputManager, InputMode, ScreenViewport, UiRect};
+use crate::input::{InputManager, InputMode, ScreenViewport, TouchInjector, UiRect};
 use crate::render::{Renderer, TextureOps, ThemePreset, UiFontConfig};
 use crate::signal;
 use crate::window::{ANativeWindow, SurfaceComposerClient};
@@ -100,11 +100,17 @@ pub struct FrameContext<'a> {
     keep_awake_requested: bool,
     hit_rects: Vec<UiRect>,
     textures: TextureOps<'a>,
+    injector: &'a TouchInjector,
 }
 
 impl<'a> FrameContext<'a> {
     pub fn is_landscape(&self) -> bool {
         self.width > self.height
+    }
+
+    /// Access the non-blocking `/dev/uinput` [`TouchInjector`] handle (cloneable across threads).
+    pub fn touch_injector(&self) -> &TouchInjector {
+        self.injector
     }
 
     /// Prevent Smart Idle FPS throttling for real-time HUDs / animations.
@@ -420,6 +426,7 @@ impl OverlayApp {
         };
 
         let input_mode = input_mgr.mode();
+        let touch_injector = input_mgr.injector();
         let mut running = true;
         let mut target_fps = config.target_fps.max(1);
         let mut idle_fps = config.idle_fps;
@@ -493,23 +500,32 @@ impl OverlayApp {
                 idle_ctrl.wake();
             }
 
-            // Live privacy flag toggles (reuse EGLContext, textures, & ImGui state).
+            // Live privacy flag toggles: try zero-flicker Transaction::setFlags first,
+            // falling back to recreating the surface + swapping EGLSurface if unsupported.
             if streamer_mode != applied_hide || hide_from_record != applied_secure {
                 applied_hide = streamer_mode;
                 applied_secure = hide_from_record;
                 idle_ctrl.wake();
-                if let Some(new_win) = recreate_surface_preserving_renderer(
-                    &mut composer,
-                    &mut renderer,
-                    native_window,
-                    &config.surface_name,
-                    surface_size,
-                    applied_hide,
-                    applied_secure,
-                ) {
-                    native_window = new_win;
-                } else {
-                    break;
+                if let Err(_err) =
+                    composer.set_surface_flags(native_window, applied_hide, applied_secure)
+                {
+                    crate::log_d!(
+                        "Live set_surface_flags unavailable ({}), falling back to EGLSurface swap",
+                        _err
+                    );
+                    if let Some(new_win) = recreate_surface_preserving_renderer(
+                        &mut composer,
+                        &mut renderer,
+                        native_window,
+                        &config.surface_name,
+                        surface_size,
+                        applied_hide,
+                        applied_secure,
+                    ) {
+                        native_window = new_win;
+                    } else {
+                        break;
+                    }
                 }
             }
 
@@ -548,6 +564,7 @@ impl OverlayApp {
                     keep_awake_requested: false,
                     hit_rects: Vec::with_capacity(4),
                     textures: tex_ops,
+                    injector: &touch_injector,
                 };
 
                 on_frame(ui, &mut ctx);

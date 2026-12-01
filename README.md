@@ -32,8 +32,10 @@ It talks directly to Android's **SurfaceFlinger** (`libgui.so` / `libutils.so`),
   `collapsible_window()`, `combo_box()`, `popup()`, and `ctx.register_current_window(ui)` automatically collect hit-test regions every frame (even when collapsed or when dropdown popups extend outside the parent window) — no manual `Vec<UiRect>` boilerplate.
 - **Live Theme Presets & Zero-Dep Config Persistence**
   Switch cleanly between `DarkViolet`, `CyberCyan`, `NordDark`, and `CrimsonDark` (or custom `ThemePalette`) at runtime without layout rescaling, and persist settings atomically with `ConfigStore` (`key = value`, zero `serde`/`toml` bloat).
-- **Live Privacy Controls**
-  Supports toggling `FLAG_SECURE` (*Hide from Recording*) and *Streamer Mode* at runtime by swapping only the `EGLSurface` while keeping shaders, font atlas, and UI state intact.
+- **Non-Blocking Touch Simulation / Gesture Injection (`TouchInjector`)**
+  Thread-safe, orientation-aware touch injection (`tap`, cubic-eased `swipe`, and low-level `touch_down` / `touch_move` / `touch_up`) running on dedicated `/dev/uinput` virtual slots (`8..10`) so injected gestures never collide with real human fingers (`slots 0..8`).
+- **Live Privacy Controls (`Transaction::setFlags` + Fallback)**
+  Updates `FLAG_SECURE` (*Hide from Recording*) and *Streamer Mode* instantaneously via `SurfaceComposerClient::Transaction::setFlags` on Android 12+ (with automatic `EGLSurface` swap fallback on older versions, preserving shaders, textures, and UI state).
 - **Graceful Cleanup**
   Async-signal-safe `SIGINT` / `SIGTERM` handler guarantees touch ungrab, `/dev/uinput` destruction, GL/EGL teardown (GL resources dropped strictly before `eglDestroyContext`), and SurfaceFlinger cleanup.
 
@@ -80,7 +82,7 @@ Add `android-surface` to your `Cargo.toml`:
 android-surface = { git = "https://github.com/divarvian/android-surface-rs.git" }
 ```
 
-Create a floating overlay in ~20 lines of Rust (see [`examples/minimal.rs`](examples/minimal.rs), [`examples/hud.rs`](examples/hud.rs), and [`examples/multi_window.rs`](examples/multi_window.rs)):
+Create a floating overlay in ~20 lines of Rust (see [`examples/minimal.rs`](examples/minimal.rs), [`examples/hud.rs`](examples/hud.rs), [`examples/multi_window.rs`](examples/multi_window.rs), and [`examples/touch_inject.rs`](examples/touch_inject.rs)):
 
 ```rust
 use android_surface::{collapsible_window, OverlayApp, OverlayConfig, WindowLayoutState};
@@ -117,11 +119,14 @@ fn main() -> Result<(), String> {
 - Rust toolchain with `aarch64-linux-android` target (`rustup target add aarch64-linux-android`)
 - Android NDK (API 29+ toolchain, auto-detected via `ANDROID_NDK_ROOT`, `ANDROID_NDK_HOME`, `ANDROID_NDK_LATEST_HOME`, or `~/Android/Sdk/ndk/*`)
 
-### Build for Android (`aarch64-linux-android`)
+### Build for Android (`arm64` & `armv7`)
 
 ```bash
-# Optimized stripped release binary (~735 KB)
+# Optimized stripped 64-bit release binary (default: aarch64-linux-android)
 ./build.sh --release
+
+# 32-bit ARM release binary (armv7-linux-androideabi)
+./build.sh --arch armv7 --release
 
 # Debug binary (enables log_d! diagnostics in logcat)
 ./build.sh --debug
@@ -129,6 +134,10 @@ fn main() -> Result<(), String> {
 # Optional UPX compression (opt-in; off by default for Android 12+ W^X safety)
 ./build.sh --release --upx
 ```
+
+### Automated GitHub Releases
+
+Pushing a semantic version tag (`git tag v0.5.0 && git push origin v0.5.0`) automatically triggers `.github/workflows/release.yml` to run host unit tests, cross-compile both `android-surface-aarch64` and `android-surface-armv7`, generate `SHA256SUMS.txt`, and publish a GitHub Release.
 
 ### Run Host Unit Tests
 

@@ -5,3 +5,7 @@ target = "aarch64-linux-android"
 # Linker is set via CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER env var in build.sh
 # This allows the NDK path to be auto-detected at build time.
 rustflags = ["-C", "link-arg=-llog", "-C", "link-arg=-landroid", "-C", "link-arg=-lEGL", "-C", "link-arg=-lGLESv3"]
+
+[target.armv7-linux-androideabi]
+# Linker is set via CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER env var in build.sh
+rustflags = ["-C", "link-arg=-llog", "-C", "link-arg=-landroid", "-C", "link-arg=-lEGL", "-C", "link-arg=-lGLESv3"]
