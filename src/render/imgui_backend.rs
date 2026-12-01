@@ -21,9 +21,9 @@ const ANDROID_SYSTEM_FONTS: &[&str] = &[
 /// Where to load the overlay's UI font from.
 #[derive(Debug, Clone)]
 pub enum FontSourceConfig {
-    /// Auto-loads Android's crisp vector system font (`/system/fonts/Roboto-Regular.ttf`,
-    /// falling back to `NotoSans-Regular.ttf` / `DroidSans.ttf`, then ImGui's built-in font).
-    /// Adds **0 KB** to the binary.
+    /// Loads Android's system vector font (`/system/fonts/Roboto-Regular.ttf`,
+    /// falling back to `NotoSans-Regular.ttf`, `DroidSans.ttf`, then ImGui's built-in font).
+    /// Adds 0 KB to the binary.
     SystemDefault,
     /// Load a TrueType/OpenType font file from disk (falls back to built-in on error).
     FromFile(PathBuf),

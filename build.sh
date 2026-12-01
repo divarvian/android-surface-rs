@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# android-surface-rs — Android arm64 / armv7 cross-compile build script
+# android-surface-rs: Android arm64 / armv7 cross-compile build script
 # Usage: ./build.sh [--arch arm64|armv7] [--debug|--release] [--upx|--no-upx]
 set -eu
 
@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# ── NDK Detection ──────────────────────────────────────────────────────
+# NDK detection
 NDK=""
 for candidate in \
   "${ANDROID_NDK:-}" \
@@ -60,7 +60,7 @@ if [ -z "$NDK" ]; then
 fi
 echo "[INFO] Using NDK: $NDK"
 
-# ── Toolchain paths ───────────────────────────────────────────────────
+# Toolchain paths
 API_LEVEL=29
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
 if [ ! -d "$TOOLCHAIN" ]; then
@@ -97,7 +97,7 @@ if [ ! -f "$CLANG" ]; then
   exit 1
 fi
 
-# ── Rust target ────────────────────────────────────────────────────────
+# Rust target
 if ! rustup target list --installed | grep -q "$TARGET"; then
   echo "[INFO] Installing Rust target: $TARGET"
   rustup target add "$TARGET"
@@ -109,7 +109,7 @@ echo "[INFO] CXX  = $CLANGXX"
 echo "[INFO] AR   = $AR"
 echo "[INFO] Mode = $MODE (UPX=$DO_UPX)"
 
-# ── Build ──────────────────────────────────────────────────────────────
+# Build
 CARGO_ARGS=(build --target "$TARGET")
 if [ "$MODE" = "release" ]; then
   CARGO_ARGS+=(--release)
@@ -124,7 +124,7 @@ echo "[SUCCESS] Build completed: $BIN_PATH"
 ls -lh "$BIN_PATH"
 file "$BIN_PATH"
 
-# ── Optional UPX compression ───────────────────────────────────────────
+# Optional UPX compression
 if [ "$DO_UPX" -eq 1 ] && [ "$MODE" = "release" ]; then
   UPX_BIN=""
   if command -v upx >/dev/null 2>&1; then UPX_BIN="upx"
@@ -139,7 +139,7 @@ if [ "$DO_UPX" -eq 1 ] && [ "$MODE" = "release" ]; then
 fi
 
 echo ""
-echo "── Deploy ─────────────────────────────────────────────────────"
+echo "Deploy:"
 echo "  adb push $BIN_PATH /data/local/tmp/android-surface"
 echo "  adb shell chmod +x /data/local/tmp/android-surface"
 echo "  adb shell su -c /data/local/tmp/android-surface"

@@ -36,7 +36,7 @@ pub struct OverlayConfig {
     pub idle_timeout: Duration,
     /// Hide overlay surface from capture layers (metadata / flag `0x40`).
     pub streamer_mode: bool,
-    /// Apply `FLAG_SECURE` (`0x80` — black screen in screen recordings).
+    /// Apply `FLAG_SECURE` (`0x80`: black screen in screen recordings).
     pub hide_from_record: bool,
     /// UI font configuration (defaults to Android system `Roboto-Regular.ttf`).
     pub font: UiFontConfig,

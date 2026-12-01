@@ -1,14 +1,14 @@
-//! SurfaceComposerClient — creates floating overlay windows on Android
-//! by directly calling into SurfaceFlinger via `dlsym`'d function pointers.
+//! SurfaceComposerClient wrapper for creating floating overlay windows on Android
+//! by calling into SurfaceFlinger via `dlsym` function pointers.
 //!
-//! Supports Android 8–17+ with per-version symbol resolution patches.
-//! Key hardening over the initial port:
-//! - Stores exact `surface_raw` alongside `control_raw` (no reverse pointer math bug).
+//! Supports Android 8-17+ with per-version symbol resolution patches.
+//! Key guarantees:
+//! - Stores exact `surface_raw` alongside `control_raw` (no reverse pointer math).
 //! - Caches the Binder `display_token` and releases it via `decStrong` on drop,
-//!   making fast 250 ms orientation polling completely leak-free.
+//!   making 250 ms orientation polling leak-free.
 //! - Reuses a single `Transaction` instance (matching C++ `static` semantics) and
 //!   releases `SurfaceComposerClient` via `decStrong` on drop.
-//! - Handles dotted Android version strings (`"8.1.0"`) and Android 15–17+ uniformly.
+//! - Handles dotted Android version strings (`"8.1.0"`) and Android 15-17+ uniformly.
 
 #![allow(dead_code)]
 
@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use super::display::{CachedDisplayInfo, DisplayInfo};
 
-// ─── Android FFI types ──────────────────────────────────────────────
+// Android FFI types
 
 /// Opaque Android native window type.
 pub enum ANativeWindow {}
@@ -53,20 +53,19 @@ const SURFACE_TO_NATIVE_WINDOW_OFFSET: usize = 8;
 /// Default display info polling interval (safe with cached `display_token`).
 const DISPLAY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-// ─── C++ ABI compatible types ───────────────────────────────────────
+// C++ ABI compatible types
 
 /// Matches the C++ `sp<T>` strong pointer return ABI on AArch64.
 ///
-/// ABI HACK: Real C++ `sp<T>` is 8 bytes, but has a non-trivial destructor
-/// (`~sp()` calls `decStrong`). On AArch64, the C++ ABI returns
-/// non-trivially-destructible types via the hidden `x8` (`sret`) register
-/// regardless of size. Making this union 32 bytes (> 16) forces Rust's
-/// `extern "C"` ABI to also use `x8` (`sret`).
+/// Real C++ `sp<T>` is 8 bytes, but has a non-trivial destructor (`~sp()` calls
+/// `decStrong`). On AArch64, the C++ ABI returns non-trivially-destructible types
+/// via the hidden `x8` (`sret`) register regardless of size. Making this union
+/// 32 bytes (> 16) forces Rust's `extern "C"` ABI to also use `x8` (`sret`).
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union StrongPointer {
     pub pointer: *mut c_void,
-    _padding: [u64; 4], // 32 bytes — forces sret on AArch64
+    _padding: [u64; 4], // 32 bytes: forces sret on AArch64
 }
 
 impl Default for StrongPointer {
@@ -77,7 +76,7 @@ impl Default for StrongPointer {
     }
 }
 
-/// C++ `ui::DisplayState` — matches layout on aarch64.
+/// C++ `ui::DisplayState` layout on aarch64.
 #[repr(C)]
 #[derive(Default)]
 struct UiDisplayState {
@@ -87,7 +86,7 @@ struct UiDisplayState {
     layer_stack_height: i32, // Size::height
 }
 
-/// C++ `DisplayInfo` (legacy, Android 8–10).
+/// Legacy C++ `DisplayInfo` layout (Android 8-10).
 #[repr(C)]
 #[derive(Default)]
 struct UiDisplayInfoLegacy {
@@ -135,7 +134,7 @@ struct SurfaceControlData {
     surface_raw: *mut c_void,
 }
 
-// ─── Function pointer types ─────────────────────────────────────────
+// Function pointer types
 
 type FnRefBaseIncStrong = unsafe extern "C" fn(*mut c_void, *const c_void);
 type FnRefBaseDecStrong = unsafe extern "C" fn(*mut c_void, *const c_void);
@@ -226,7 +225,7 @@ pub(crate) fn parse_android_version(raw: &str) -> u32 {
     }
 }
 
-// ─── Resolved function pointers ─────────────────────────────────────
+// Resolved function pointers
 
 struct Functionals {
     android_version: u32,
@@ -296,7 +295,7 @@ impl Functionals {
         let libutils = unsafe { libloading::Library::new(utils_path) }
             .map_err(|e| format!("Failed to open {}: {}", utils_path, e))?;
 
-        // ── Resolve base symbols ────────────────────────────────────
+        // Resolve base symbols
         let mut f = Functionals {
             android_version: version,
             ref_base_inc_strong: Self::resolve(&libutils, b"_ZNK7android7RefBase9incStrongEPKv\0"),
@@ -388,7 +387,7 @@ impl Functionals {
             ),
         };
 
-        // ── Apply per-version patches ───────────────────────────────
+        // Apply per-version patches
         match version {
             15.. => {
                 // Android 15, 16, 17+
@@ -487,7 +486,7 @@ impl Functionals {
     }
 }
 
-// ─── SurfaceComposerClient ─────────────────────────────────────────
+// SurfaceComposerClient
 
 /// Main interface for creating Android floating overlay windows via SurfaceFlinger.
 pub struct SurfaceComposerClient {
@@ -777,7 +776,7 @@ impl SurfaceComposerClient {
         match self.query_display_with_token(&token) {
             Ok(info) => Ok(info),
             Err(first_err) => {
-                // Token might have been invalidated after display hotplug — refresh once.
+                // Token may have been invalidated after display hotplug; refresh once.
                 crate::log_w!(
                     "Display query failed ({}), refreshing display token",
                     first_err

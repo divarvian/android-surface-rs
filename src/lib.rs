@@ -1,17 +1,17 @@
 //! # android-surface
 //!
-//! Zero-lag Android floating Dear ImGui overlay engine written in Rust.
+//! Android floating Dear ImGui overlay engine written in Rust.
 //!
-//! ## Highlights
-//! - **Square Surface Rotation (`M × M`)**: creates a single SurfaceFlinger + EGL
-//!   surface sized to `max(width, height)`. Rotating portrait ↔ landscape requires
-//!   zero surface teardown and zero frame lag.
+//! ## Overview
+//! - **Square Surface Rotation (`M x M`)**: creates a single SurfaceFlinger + EGL
+//!   surface sized to `max(width, height)`. Rotating between portrait and landscape
+//!   updates coordinates without tearing down the surface or ImGui state.
 //! - **Multi-Touch `/dev/uinput` Pass-Through**: grabs physical touch devices once,
-//!   auto-collects hit rectangles for all windows, popups, and combo dropdowns,
-//!   and forwards all non-UI multi-touch gestures cleanly to Android's InputReader.
-//! - **Crisp System / Custom TTF Fonts & Live Themes**: auto-loads Android's system
-//!   `Roboto-Regular.ttf` (0 KB bloat) and supports live [`ThemePreset`] switching.
-//! - **Smart Idle FPS, Zero-Dep Config Persistence, RGBA8 Textures & [`HudCanvas`]**.
+//!   auto-collects hit rectangles for windows, popups, and combo dropdowns, and
+//!   forwards non-UI multi-touch gestures to Android's InputReader.
+//! - **System / Custom TTF Fonts & Live Themes**: loads Android's system
+//!   `Roboto-Regular.ttf` by default and supports live [`ThemePreset`] switching.
+//! - **Smart Idle FPS, Config Persistence, RGBA8 Textures & [`HudCanvas`]**.
 //!
 //! ## Quick Start
 //! ```no_run

@@ -188,7 +188,7 @@ fn render_demo_body(ui: &imgui::Ui, ctx: &mut FrameContext<'_>, demo: &mut DemoS
     ui.separator();
 
     if let Some(_tab_bar) = ui.tab_bar("MainTabs") {
-        // ── Settings Tab ────────────────────────────────────────────
+        // Settings tab
         if let Some(_tab) = ui.tab_item("Settings") {
             ui.spacing();
             ui.text("Appearance");
@@ -235,7 +235,7 @@ fn render_demo_body(ui: &imgui::Ui, ctx: &mut FrameContext<'_>, demo: &mut DemoS
             ui.text("Display & Privacy");
             ui.checkbox("Hide from Recording", &mut ctx.hide_from_record);
             if ui.is_item_hovered() {
-                ui.tooltip_text("FLAG_SECURE — black screen in recordings");
+                ui.tooltip_text("FLAG_SECURE (black screen in recordings)");
             }
             ui.checkbox("Streamer Mode", &mut ctx.streamer_mode);
             if ui.is_item_hovered() {
@@ -249,7 +249,7 @@ fn render_demo_body(ui: &imgui::Ui, ctx: &mut FrameContext<'_>, demo: &mut DemoS
             }
         }
 
-        // ── About & Credits Tab ─────────────────────────────────────
+        // About & Credits tab
         if let Some(_tab) = ui.tab_item("About") {
             ui.spacing();
             if let Some(tex_id) = demo.badge_tex {
@@ -266,14 +266,14 @@ fn render_demo_body(ui: &imgui::Ui, ctx: &mut FrameContext<'_>, demo: &mut DemoS
             ui.spacing();
             ui.separator();
             ui.text("Open-Source Credits");
-            ui.text_wrapped("• Dear ImGui (Omar Cornut) — MIT");
-            ui.text_wrapped("• imgui-rs & imgui-glow-renderer — MIT / Apache-2.0");
-            ui.text_wrapped("• glow & khronos-egl — MIT / Apache-2.0");
-            ui.text_wrapped("• libloading & libc — ISC / MIT / Apache-2.0");
-            ui.text_wrapped("• Android SurfaceFlinger & Linux uinput/evdev");
+            ui.text_wrapped("- Dear ImGui (Omar Cornut), MIT");
+            ui.text_wrapped("- imgui-rs & imgui-glow-renderer, MIT / Apache-2.0");
+            ui.text_wrapped("- glow & khronos-egl, MIT / Apache-2.0");
+            ui.text_wrapped("- libloading & libc, ISC / MIT / Apache-2.0");
+            ui.text_wrapped("- Android SurfaceFlinger & Linux uinput/evdev");
         }
 
-        // ── Debug Tab ───────────────────────────────────────────────
+        // Debug tab
         if let Some(_tab) = ui.tab_item("Debug") {
             ui.spacing();
             ui.text(format!("Font: {}", ctx.active_font));
@@ -313,7 +313,7 @@ fn render_demo_body(ui: &imgui::Ui, ctx: &mut FrameContext<'_>, demo: &mut DemoS
     }
 }
 
-/// Generate a crisp 64×64 rounded violet/cyan RGBA8 badge procedurally (zero assets).
+/// Generate a 64x64 rounded gradient RGBA8 badge procedurally.
 fn generate_badge_rgba(w: u32, h: u32) -> Vec<u8> {
     let mut buf = vec![0u8; (w * h * 4) as usize];
     let cx = w as f32 * 0.5;

@@ -1,7 +1,7 @@
 //! OpenGL ES 3 RGBA8 texture management for Dear ImGui (`glow` + `imgui-glow-renderer`).
 //!
-//! Zero external image-decoding dependencies — accepts raw RGBA8 pixel slices
-//! and automatically frees all GPU textures on [`Renderer::shutdown`] / `Drop`.
+//! Accepts raw RGBA8 pixel slices with no extra image-decoding crates and frees
+//! all GPU textures automatically on [`crate::Renderer::shutdown`] / `Drop`.
 
 use std::collections::HashMap;
 

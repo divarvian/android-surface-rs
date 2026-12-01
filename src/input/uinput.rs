@@ -21,7 +21,7 @@ pub const fn ioctl_req(val: u32) -> IoctlReq {
     val as IoctlReq
 }
 
-// ─── Linux input ABI structures ─────────────────────────────────────
+// Linux input ABI structures
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -67,7 +67,7 @@ struct UinputUserDev {
     absflat: [i32; ABS_CNT],
 }
 
-// ─── Linux input event constants ────────────────────────────────────
+// Linux input event constants
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
@@ -90,7 +90,7 @@ pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const INPUT_PROP_DIRECT: c_int = 0x01;
 const BUS_USB: u16 = 0x03;
 
-// ─── evdev & uinput ioctl numbers ───────────────────────────────────
+// evdev & uinput ioctl numbers
 
 pub const EVIOCGRAB: u32 = 0x4004_4590; // _IOW('E', 0x90, int)
 pub const EVIOCGID: u32 = 0x8008_4502; // _IOR('E', 0x02, struct input_id)

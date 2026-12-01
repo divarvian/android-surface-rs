@@ -1,9 +1,9 @@
 //! Fullscreen background HUD canvas helper (`HudCanvas`).
 //!
 //! Wraps ImGui's background draw list with automatic clipping to the visible
-//! screen bounds `[0..width, 0..height]` (essential on our `M × M` square surface)
-//! and provides crisp HUD primitives (outlined text, lines, boxes, corner boxes,
-//! circles, crosshairs, and FPS status badges).
+//! screen bounds `[0..width, 0..height]` (for our `M x M` square surface)
+//! and provides HUD drawing primitives (outlined text, lines, boxes, corner
+//! boxes, circles, crosshairs, and FPS status badges).
 
 use imgui::DrawListMut;
 
@@ -87,7 +87,7 @@ impl<'ui> HudCanvas<'ui> {
             .build();
     }
 
-    /// Draw a sleek 4-corner bracket box (8 segments) around `[min..max]`.
+    /// Draw a 4-corner bracket box (8 segments) around `[min..max]`.
     pub fn corner_box(
         &self,
         min: [f32; 2],
@@ -117,7 +117,7 @@ impl<'ui> HudCanvas<'ui> {
             .build();
     }
 
-    /// Draw crisp outlined text readable over any bright or dark background.
+    /// Draw outlined text readable over both light and dark backgrounds.
     pub fn text_outlined(
         &self,
         pos: [f32; 2],

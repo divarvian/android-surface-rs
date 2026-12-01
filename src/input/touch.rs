@@ -488,7 +488,7 @@ impl InputManager {
                 if ret < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.raw_os_error() == Some(libc::EINTR) {
-                        continue; // Interrupted by signal — re-check `running` and keep going
+                        continue; // Interrupted by signal; re-check `running` and continue.
                     }
                     crate::log_e!("Input poll() failed: {}", err);
                     break;
