@@ -194,6 +194,68 @@ impl<'ui> HudCanvas<'ui> {
     pub fn image(&self, tex_id: imgui::TextureId, min: [f32; 2], max: [f32; 2]) {
         self.draw.add_image(tex_id, min, max).build();
     }
+
+    /// Draw a rounded textured rectangle with custom UV coordinates and RGBA tint.
+    ///
+    /// Useful for circular sprite-atlas icons (`rounding = radius`).
+    pub fn image_rounded_uv(
+        &self,
+        tex_id: imgui::TextureId,
+        min: [f32; 2],
+        max: [f32; 2],
+        uv_min: [f32; 2],
+        uv_max: [f32; 2],
+        tint: [f32; 4],
+        rounding: f32,
+    ) {
+        self.draw
+            .add_image_rounded(tex_id, min, max, rounding)
+            .uv_min(uv_min)
+            .uv_max(uv_max)
+            .col(tint)
+            .build();
+    }
+
+    /// Draw an open circular arc stroke from `a_min` to `a_max` radians.
+    pub fn arc(
+        &self,
+        center: [f32; 2],
+        radius: f32,
+        a_min: f32,
+        a_max: f32,
+        color: [f32; 4],
+        thickness: f32,
+        num_segments: i32,
+    ) {
+        if self.raw_list.is_null() || radius <= 0.0 || thickness <= 0.0 {
+            return;
+        }
+        let col_u32 = rgba_f32_to_u32(color);
+        let segs = num_segments.max(3);
+        unsafe {
+            imgui::sys::ImDrawList_PathArcTo(
+                self.raw_list,
+                imgui::sys::ImVec2 {
+                    x: center[0],
+                    y: center[1],
+                },
+                radius,
+                a_min,
+                a_max,
+                segs,
+            );
+            imgui::sys::ImDrawList_PathStroke(self.raw_list, col_u32, 0, thickness);
+        }
+    }
+}
+
+#[inline]
+fn rgba_f32_to_u32(c: [f32; 4]) -> u32 {
+    let r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let g = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let b = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let a = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    r | (g << 8) | (b << 16) | (a << 24)
 }
 
 impl Drop for HudCanvas<'_> {
