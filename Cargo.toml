@@ -1,0 +1,25 @@
+[package]
+name = "android-surface"
+version = "0.2.0"
+edition = "2021"
+authors = ["divarvian"]
+description = "Zero-lag Android floating Dear ImGui overlay engine via SurfaceFlinger, EGL/GLES3, and /dev/uinput multi-touch pass-through"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/divarvian/android-surface-rs"
+readme = "README.md"
+keywords = ["android", "imgui", "surfaceflinger", "overlay", "uinput"]
+categories = ["gui", "os::android-apis", "rendering"]
+
+[dependencies]
+libc = "0.2"
+libloading = "0.8"
+khronos-egl = { version = "6.0", features = ["dynamic"] }
+glow = "0.13"
+imgui = "0.12"
+imgui-glow-renderer = "0.12"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
