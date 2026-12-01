@@ -33,6 +33,9 @@
 //! }
 //! ```
 
+/// Crate version string from `Cargo.toml` (e.g. `"0.6.0"`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[macro_use]
 pub mod log;
 pub mod app;
