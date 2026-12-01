@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use glow::HasContext;
+use imgui::internal::RawCast;
 
 use super::egl_context::{ANativeWindow, EglContext};
 use super::texture::{TextureOps, TextureStore};
@@ -14,9 +15,56 @@ use super::theme::{apply_colors, apply_layout, ThemePalette, ThemePreset};
 /// Candidate Android system fonts searched by [`FontSourceConfig::SystemDefault`].
 const ANDROID_SYSTEM_FONTS: &[&str] = &[
     "/system/fonts/Roboto-Regular.ttf",
+    "/system/fonts/RobotoStatic-Regular.ttf",
     "/system/fonts/NotoSans-Regular.ttf",
     "/system/fonts/DroidSans.ttf",
 ];
+
+const ANDROID_SYMBOL_FONTS: &[&str] = &[
+    "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+    "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
+    "/system/fonts/NotoSansSymbols-Regular.ttf",
+];
+
+const ANDROID_THAI_FONTS: &[&str] = &[
+    "/system/fonts/NotoSansThai-Regular.ttf",
+    "/system/fonts/NotoSansThaiUI-Regular.ttf",
+];
+
+const ANDROID_CJK_FONTS: &[&str] = &[
+    "/system/fonts/DroidSansFallback.ttf",
+    "/system/fonts/NotoSansSC-Regular.ttf",
+    "/system/fonts/NotoSansJP-Regular.ttf",
+    "/system/fonts/NotoSansKR-Regular.ttf",
+];
+
+/// Primary glyph range for [`FontGlyphPreset::ExtendedUnicode`] / [`FontGlyphPreset::ExtendedUnicodeWithCjk`]:
+/// Basic Latin + Latin Extended + Greek + Cyrillic + Vietnamese + General Punctuation.
+const EXTENDED_LATIN_RANGES: &[u32] = &[
+    0x0020, 0x024F, // Basic Latin + Latin-1 + Latin Extended-A/B
+    0x0370, 0x052F, // Greek + Cyrillic + Cyrillic Supplement
+    0x1E00, 0x206F, // Latin Extended Additional (Vietnamese) + General Punctuation
+    0,
+];
+
+/// Symbol glyph range merged from Android NotoSansSymbols system fonts.
+const SYMBOL_GLYPH_RANGES: &[u32] = &[
+    0x2000, 0x27BF, // Punctuation, Arrows, Math, Box Drawing, Geometric Shapes, Dingbats
+    0x3000, 0x30FF, // CJK Punctuation, Hiragana, Katakana
+    0,
+];
+
+/// Which Unicode glyph ranges and Android system fallback fonts to bake into the ImGui atlas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FontGlyphPreset {
+    /// Basic Latin / ASCII (`0x0020..=0x00FF`). Lowest VRAM and fastest startup.
+    #[default]
+    Ascii,
+    /// Latin Extended, Greek, Cyrillic, Vietnamese, Thai, and Symbols (merges Android system fonts).
+    ExtendedUnicode,
+    /// [`Self::ExtendedUnicode`] plus common CJK (Chinese/Japanese) glyphs from Android system fonts.
+    ExtendedUnicodeWithCjk,
+}
 
 /// Where to load the overlay's UI font from.
 #[derive(Debug, Clone)]
@@ -39,6 +87,15 @@ pub struct UiFontConfig {
     pub source: FontSourceConfig,
     /// Logical base font size before high-DPI scaling (default: `20.0`).
     pub base_size: f32,
+    /// Glyph coverage & Android system fallback font merging preset (default: [`FontGlyphPreset::Ascii`]).
+    pub glyph_preset: FontGlyphPreset,
+    /// Optional caller-supplied TrueType (`.ttf`) fallback font bytes for Kana/CJK glyphs
+    /// when [`FontGlyphPreset::ExtendedUnicodeWithCjk`] is selected.
+    ///
+    /// Useful on modern Android ROMs that only ship CFF2 `.ttc` system CJK fonts
+    /// unsupported by Dear ImGui's `stb_truetype` rasterizer. When `None`, the renderer
+    /// searches standard TrueType CJK system fonts in `/system/fonts/`.
+    pub cjk_fallback_ttf: Option<Vec<u8>>,
 }
 
 impl Default for UiFontConfig {
@@ -46,6 +103,8 @@ impl Default for UiFontConfig {
         Self {
             source: FontSourceConfig::SystemDefault,
             base_size: 20.0,
+            glyph_preset: FontGlyphPreset::Ascii,
+            cjk_fallback_ttf: None,
         }
     }
 }
@@ -303,8 +362,67 @@ fn configure_fonts(
             .map(|(bytes, file_name)| (bytes, format!("{} ({:.0}px)", file_name, target_px))),
     };
 
-    if let Some((bytes, label)) = ttf_bytes {
-        imgui.fonts().add_font(&[imgui::FontSource::TtfData {
+    if let Some((bytes, mut label)) = ttf_bytes.filter(|(b, _)| is_valid_truetype(b)) {
+        let primary_ranges = match font_cfg.glyph_preset {
+            FontGlyphPreset::Ascii => imgui::FontGlyphRanges::default(),
+            FontGlyphPreset::ExtendedUnicode | FontGlyphPreset::ExtendedUnicodeWithCjk => {
+                imgui::FontGlyphRanges::from_slice(EXTENDED_LATIN_RANGES)
+            }
+        };
+
+        // Load optional Android system fallback fonts (0 KB binary cost) before building sources.
+        let mut merged_fonts: Vec<(Vec<u8>, imgui::FontGlyphRanges)> = Vec::new();
+        let mut merged_tags: Vec<&'static str> = Vec::new();
+
+        if matches!(
+            font_cfg.glyph_preset,
+            FontGlyphPreset::ExtendedUnicode | FontGlyphPreset::ExtendedUnicodeWithCjk
+        ) {
+            for &sym_path in ANDROID_SYMBOL_FONTS {
+                if let Ok(sym_bytes) = std::fs::read(sym_path) {
+                    if is_valid_truetype(&sym_bytes) {
+                        merged_fonts.push((
+                            sym_bytes,
+                            imgui::FontGlyphRanges::from_slice(SYMBOL_GLYPH_RANGES),
+                        ));
+                        if !merged_tags.contains(&"Sym") {
+                            merged_tags.push("Sym");
+                        }
+                    }
+                }
+            }
+            if let Some((thai_bytes, _)) = load_first_available_system_font(ANDROID_THAI_FONTS) {
+                merged_fonts.push((thai_bytes, imgui::FontGlyphRanges::thai()));
+                merged_tags.push("Thai");
+            }
+        }
+
+        let cjk_font: Option<std::borrow::Cow<'_, [u8]>> = if font_cfg.glyph_preset
+            == FontGlyphPreset::ExtendedUnicodeWithCjk
+        {
+            if let Some(custom) = font_cfg
+                .cjk_fallback_ttf
+                .as_deref()
+                .filter(|b| is_valid_truetype(b))
+            {
+                merged_tags.push("CJK");
+                Some(std::borrow::Cow::Borrowed(custom))
+            } else if let Some((cjk_bytes, _)) = load_first_available_system_font(ANDROID_CJK_FONTS)
+            {
+                merged_tags.push("CJK");
+                Some(std::borrow::Cow::Owned(cjk_bytes))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Cap fallback raster size & use 1x1 oversampling so atlas always fits in <= 4096px GL texture.
+        let fallback_px = target_px.min(28.0);
+        let mut sources: Vec<imgui::FontSource<'_>> =
+            Vec::with_capacity(1 + merged_fonts.len() + usize::from(cjk_font.is_some()) * 2);
+        sources.push(imgui::FontSource::TtfData {
             data: &bytes,
             size_pixels: target_px,
             config: Some(imgui::FontConfig {
@@ -312,22 +430,109 @@ fn configure_fonts(
                 oversample_h: 2,
                 oversample_v: 1,
                 pixel_snap_h: true,
+                glyph_ranges: primary_ranges.clone(),
                 ..Default::default()
             }),
-        }]);
-        (true, label)
-    } else {
-        imgui
-            .fonts()
-            .add_font(&[imgui::FontSource::DefaultFontData { config: None }]);
-        (false, format!("ImGui Builtin ({:.0}px scaled)", target_px))
+        });
+
+        for (fb_bytes, fb_ranges) in &merged_fonts {
+            sources.push(imgui::FontSource::TtfData {
+                data: fb_bytes,
+                size_pixels: fallback_px,
+                config: Some(imgui::FontConfig {
+                    size_pixels: fallback_px,
+                    oversample_h: 1,
+                    oversample_v: 1,
+                    pixel_snap_h: true,
+                    glyph_ranges: fb_ranges.clone(),
+                    ..Default::default()
+                }),
+            });
+        }
+
+        if let Some(cjk_data) = cjk_font.as_deref() {
+            for cjk_ranges in [
+                imgui::FontGlyphRanges::chinese_simplified_common(),
+                imgui::FontGlyphRanges::japanese(),
+            ] {
+                sources.push(imgui::FontSource::TtfData {
+                    data: cjk_data,
+                    size_pixels: fallback_px,
+                    config: Some(imgui::FontConfig {
+                        size_pixels: fallback_px,
+                        oversample_h: 1,
+                        oversample_v: 1,
+                        pixel_snap_h: true,
+                        glyph_ranges: cjk_ranges,
+                        ..Default::default()
+                    }),
+                });
+            }
+        }
+
+        imgui.fonts().add_font(&sources);
+
+        // Verify that stb_truetype actually built the atlas; never let ImGui assert on frame 1.
+        if build_font_atlas_checked(imgui) {
+            if !merged_tags.is_empty() {
+                label.push_str(&format!(" +[{}]", merged_tags.join(",")));
+            }
+            return (true, label);
+        }
+
+        // Retry with primary font only (drop merged fallback fonts).
+        if !merged_tags.is_empty() {
+            crate::log_w!(
+                "Font atlas build failed with merged fallbacks {:?}, retrying primary font only",
+                merged_tags
+            );
+            imgui.fonts().clear();
+            imgui.fonts().add_font(&[imgui::FontSource::TtfData {
+                data: &bytes,
+                size_pixels: target_px,
+                config: Some(imgui::FontConfig {
+                    size_pixels: target_px,
+                    oversample_h: 2,
+                    oversample_v: 1,
+                    pixel_snap_h: true,
+                    glyph_ranges: primary_ranges,
+                    ..Default::default()
+                }),
+            }]);
+            if build_font_atlas_checked(imgui) {
+                return (true, label);
+            }
+        }
+
+        crate::log_w!("Primary TTF atlas build failed, falling back to ImGui built-in font");
+        imgui.fonts().clear();
     }
+
+    imgui
+        .fonts()
+        .add_font(&[imgui::FontSource::DefaultFontData { config: None }]);
+    let _ = build_font_atlas_checked(imgui);
+    (false, format!("ImGui Builtin ({:.0}px scaled)", target_px))
+}
+
+/// Returns `true` only for standard TrueType SFNT binaries supported by Dear ImGui's
+/// `stb_truetype` backend (rejects OpenType CFF `OTTO` and `.ttc` collections like
+/// Android's `NotoSansCJK-Regular.ttc` which cause `ImFontAtlas::Build()` to fail).
+fn is_valid_truetype(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    matches!(&bytes[0..4], [0x00, 0x01, 0x00, 0x00] | b"true")
+}
+
+fn build_font_atlas_checked(imgui: &mut imgui::Context) -> bool {
+    unsafe { imgui::sys::ImFontAtlas_Build(imgui.fonts().raw_mut()) }
 }
 
 fn load_first_available_system_font(candidates: &[&str]) -> Option<(Vec<u8>, String)> {
     for &path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            if !bytes.is_empty() {
+            if is_valid_truetype(&bytes) {
                 let name = std::path::Path::new(path)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -348,4 +553,37 @@ fn get_time_sec() -> f64 {
         libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
     }
     ts.tv_sec as f64 + (ts.tv_nsec as f64 / 1_000_000_000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_truetype_headers_and_rejects_cff_and_ttc() {
+        assert!(is_valid_truetype(&[
+            0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(is_valid_truetype(b"true00000000"));
+        assert!(!is_valid_truetype(b"OTTO00000000"));
+        assert!(!is_valid_truetype(b"ttcf00000000"));
+        assert!(!is_valid_truetype(&[]));
+        assert!(!is_valid_truetype(&[0x00, 0x01, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn invalid_custom_cjk_fallback_does_not_break_atlas_build() {
+        let mut ctx = imgui::Context::create();
+        let cfg = UiFontConfig {
+            source: FontSourceConfig::FromBytes(b"OTTO_INVALID".to_vec()),
+            base_size: 20.0,
+            glyph_preset: FontGlyphPreset::ExtendedUnicodeWithCjk,
+            cjk_fallback_ttf: Some(b"ttcf_INVALID".to_vec()),
+        };
+        let (loaded_ttf, label) = configure_fonts(&mut ctx, &cfg, 24.0);
+        assert!(!loaded_ttf);
+        assert!(label.contains("ImGui Builtin"));
+        let built = unsafe { ctx.fonts().raw_mut().TexReady } || build_font_atlas_checked(&mut ctx);
+        assert!(built);
+    }
 }

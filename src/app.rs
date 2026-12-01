@@ -350,7 +350,7 @@ impl OverlayApp {
     /// Windows drawn via [`collapsible_window`], [`combo_box`], [`popup`], or
     /// [`FrameContext::register_current_window`] automatically register their touch
     /// hit-test regions for `/dev/uinput` pass-through.
-    pub fn run<F>(config: OverlayConfig, mut on_frame: F) -> Result<(), String>
+    pub fn run<F>(mut config: OverlayConfig, mut on_frame: F) -> Result<(), String>
     where
         F: FnMut(&imgui::Ui, &mut FrameContext<'_>),
     {
@@ -403,6 +403,11 @@ impl OverlayApp {
                     return Err(e);
                 }
             };
+        // Release any caller-supplied TTF buffers now that the GPU font atlas is built.
+        config.font.cjk_fallback_ttf = None;
+        if matches!(config.font.source, crate::FontSourceConfig::FromBytes(_)) {
+            config.font.source = crate::FontSourceConfig::Builtin;
+        }
         renderer.apply_theme(applied_theme);
         let active_font = renderer.active_font_name().to_string();
 

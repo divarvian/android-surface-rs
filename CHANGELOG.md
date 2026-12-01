@@ -9,6 +9,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 - Additional `HudCanvas` drawing primitives: `image_rounded_uv()` for rounded UV-cropped sprite atlas icons, `arc()` for open circular arc strokes, and `triangle_filled()` for filled triangle markers.
+- Configurable Unicode font glyph presets (`FontGlyphPreset::Ascii`, `ExtendedUnicode`, `ExtendedUnicodeWithCjk`) and optional `cjk_fallback_ttf` in `UiFontConfig`, with TrueType validation, automatic Android system fallback merging (Symbols, Thai, Kana/CJK), and safe atlas-build fallback.
 
 ## [0.5.0] - 2026-12-01
 
