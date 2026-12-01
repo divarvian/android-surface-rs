@@ -117,6 +117,14 @@ impl<'ui> HudCanvas<'ui> {
             .build();
     }
 
+    /// Draw a filled triangle.
+    pub fn triangle_filled(&self, p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], color: [f32; 4]) {
+        self.draw
+            .add_triangle(p1, p2, p3, color)
+            .filled(true)
+            .build();
+    }
+
     /// Draw outlined text readable over both light and dark backgrounds.
     pub fn text_outlined(
         &self,
@@ -198,6 +206,7 @@ impl<'ui> HudCanvas<'ui> {
     /// Draw a rounded textured rectangle with custom UV coordinates and RGBA tint.
     ///
     /// Useful for circular sprite-atlas icons (`rounding = radius`).
+    #[allow(clippy::too_many_arguments)]
     pub fn image_rounded_uv(
         &self,
         tex_id: imgui::TextureId,
@@ -217,6 +226,7 @@ impl<'ui> HudCanvas<'ui> {
     }
 
     /// Draw an open circular arc stroke from `a_min` to `a_max` radians.
+    #[allow(clippy::too_many_arguments)]
     pub fn arc(
         &self,
         center: [f32; 2],
@@ -308,5 +318,14 @@ mod tests {
         assert_eq!(segs[1], ([100.0, 200.0], [100.0, 300.0]));
         assert_eq!(segs[6], ([250.0, 600.0], [300.0, 600.0]));
         assert_eq!(segs[7], ([300.0, 500.0], [300.0, 600.0]));
+    }
+
+    #[test]
+    fn rgba_f32_to_u32_packs_and_clamps_channels() {
+        assert_eq!(rgba_f32_to_u32([0.0, 0.0, 0.0, 0.0]), 0x0000_0000);
+        assert_eq!(rgba_f32_to_u32([1.0, 1.0, 1.0, 1.0]), 0xFFFF_FFFF);
+        assert_eq!(rgba_f32_to_u32([1.0, 0.0, 0.0, 1.0]), 0xFF00_00FF);
+        assert_eq!(rgba_f32_to_u32([0.0, 1.0, 0.0, 0.5]), 0x8000_FF00);
+        assert_eq!(rgba_f32_to_u32([-0.5, 2.0, 0.0, 1.5]), 0xFF00_FF00);
     }
 }

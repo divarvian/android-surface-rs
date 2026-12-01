@@ -5,6 +5,11 @@ All notable changes to `android-surface-rs` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Additional `HudCanvas` drawing primitives: `image_rounded_uv()` for rounded UV-cropped sprite atlas icons, `arc()` for open circular arc strokes, and `triangle_filled()` for filled triangle markers.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added
