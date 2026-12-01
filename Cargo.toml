@@ -1,6 +1,6 @@
 [package]
 name = "android-surface"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["divarvian"]
 description = "Zero-lag Android floating Dear ImGui overlay engine via SurfaceFlinger, EGL/GLES3, and /dev/uinput multi-touch pass-through"

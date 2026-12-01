@@ -1,14 +1,21 @@
 //! High-level overlay application runner (`OverlayApp`).
 //!
-//! Encapsulates SurfaceFlinger square-surface lifecycle, zero-lag rotation,
-//! EGL/GLES3 + Dear ImGui rendering, `/dev/uinput` multi-touch pass-through,
-//! live privacy flag toggling, and `SIGINT`/`SIGTERM` graceful shutdown.
+//! Encapsulates:
+//! - SurfaceFlinger `M × M` square surface + zero-lag rotation
+//! - EGL/GLES3 + Dear ImGui rendering with Android system/custom TTF fonts
+//! - `/dev/uinput` multi-touch pass-through with per-slot hit-testing
+//! - Smart Idle FPS power throttling (with `ctx.keep_awake()` override)
+//! - Synchronous GPU RGBA8 texture creation (`ctx.create_rgba_texture(...)`)
+//! - Fullscreen background HUD helper (`ctx.hud(ui)`)
+//! - Live `FLAG_SECURE` / Streamer Mode toggling & `SIGINT`/`SIGTERM` graceful shutdown
 
 use std::ffi::CString;
+use std::time::Duration;
 
-use crate::frame_limiter::FrameLimiter;
+use crate::frame_limiter::{FrameLimiter, IdleFpsController};
+use crate::hud::HudCanvas;
 use crate::input::{InputManager, InputMode, ScreenViewport, UiRect};
-use crate::render::Renderer;
+use crate::render::{Renderer, TextureOps, UiFontConfig};
 use crate::signal;
 use crate::window::{ANativeWindow, SurfaceComposerClient};
 
@@ -17,12 +24,19 @@ use crate::window::{ANativeWindow, SurfaceComposerClient};
 pub struct OverlayConfig {
     /// Surface name visible in `dumpsys SurfaceFlinger`.
     pub surface_name: String,
-    /// Initial frame rate cap (clamped to `>= 1`).
+    /// Active frame rate cap (clamped to `>= 1`).
     pub target_fps: u32,
+    /// Optional power-saving FPS cap applied after `idle_timeout` without UI touch
+    /// or `ctx.keep_awake()` calls (default: `Some(15)`). Set `None` to disable.
+    pub idle_fps: Option<u32>,
+    /// Inactivity duration before dropping to `idle_fps` (default: `2s`).
+    pub idle_timeout: Duration,
     /// Hide overlay surface from capture layers (metadata / flag `0x40`).
     pub streamer_mode: bool,
     /// Apply `FLAG_SECURE` (`0x80` — black screen in screen recordings).
     pub hide_from_record: bool,
+    /// UI font configuration (defaults to Android system `Roboto-Regular.ttf`).
+    pub font: UiFontConfig,
 }
 
 impl Default for OverlayConfig {
@@ -30,18 +44,20 @@ impl Default for OverlayConfig {
         Self {
             surface_name: String::from("android-surface"),
             target_fps: 60,
+            idle_fps: Some(15),
+            idle_timeout: Duration::from_secs(2),
             streamer_mode: true,
             hide_from_record: false,
+            font: UiFontConfig::default(),
         }
     }
 }
 
-/// Per-frame state passed to the user's UI callback.
+/// Per-frame state and GPU texture operations passed to the user's UI callback.
 ///
-/// Mutating `running`, `target_fps`, `streamer_mode`, or `hide_from_record` takes
-/// effect automatically on the current/next frame.
-#[derive(Debug, Clone)]
-pub struct FrameContext {
+/// Mutating `running`, `target_fps`, `idle_fps`, `streamer_mode`, or
+/// `hide_from_record` takes effect automatically.
+pub struct FrameContext<'a> {
     /// Active visible screen width in pixels (updates on rotation).
     pub width: i32,
     /// Active visible screen height in pixels (updates on rotation).
@@ -54,21 +70,73 @@ pub struct FrameContext {
     pub rotated_this_frame: bool,
     /// Active touch transport mode (`UinputPassthrough`, `PassiveFallback`, or `Dummy`).
     pub input_mode: InputMode,
+    /// Human-readable label of the active loaded font (e.g. `"Roboto-Regular.ttf (38px)"`).
+    pub active_font: &'a str,
+    /// Effective FPS cap currently applied by the frame limiter (`target_fps` or `idle_fps`).
+    pub effective_fps: u32,
+    /// `true` while power-saving idle throttling is active.
+    pub is_idle: bool,
 
     // Live mutable controls
     /// Set to `false` to exit the overlay loop cleanly.
     pub running: bool,
-    /// Target frame rate cap.
+    /// Active target frame rate cap.
     pub target_fps: u32,
+    /// Optional power-saving idle FPS cap (`None` disables throttling).
+    pub idle_fps: Option<u32>,
     /// Live toggle for streamer mode (`0x40` / metadata).
     pub streamer_mode: bool,
     /// Live toggle for `FLAG_SECURE` (`0x80`).
     pub hide_from_record: bool,
+
+    keep_awake_requested: bool,
+    textures: TextureOps<'a>,
 }
 
-impl FrameContext {
+impl<'a> FrameContext<'a> {
     pub fn is_landscape(&self) -> bool {
         self.width > self.height
+    }
+
+    /// Prevent Smart Idle FPS throttling for real-time HUDs / animations.
+    pub fn keep_awake(&mut self) {
+        self.keep_awake_requested = true;
+    }
+
+    /// Open a fullscreen background [`HudCanvas`] automatically clipped to `[0..width, 0..height]`.
+    pub fn hud<'ui>(&self, ui: &'ui imgui::Ui) -> HudCanvas<'ui> {
+        HudCanvas::new(ui, self.width, self.height)
+    }
+
+    /// Upload a new raw RGBA8 texture to OpenGL ES 3 synchronously and return its [`imgui::TextureId`].
+    pub fn create_rgba_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<imgui::TextureId, String> {
+        self.textures.create_rgba(width, height, rgba)
+    }
+
+    /// Update an existing RGBA8 GPU texture in place.
+    pub fn update_rgba_texture(
+        &mut self,
+        id: imgui::TextureId,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        self.textures.update_rgba(id, width, height, rgba)
+    }
+
+    /// Destroy a GPU texture created via [`Self::create_rgba_texture`].
+    pub fn destroy_texture(&mut self, id: imgui::TextureId) -> bool {
+        self.textures.destroy(id)
+    }
+
+    /// Number of currently allocated user GPU textures.
+    pub fn texture_count(&self) -> usize {
+        self.textures.count()
     }
 }
 
@@ -101,11 +169,11 @@ pub fn collapsible_window<F>(
     _ui: &imgui::Ui,
     title: &str,
     layout: &mut WindowLayoutState,
-    ctx: &mut FrameContext,
+    ctx: &mut FrameContext<'_>,
     body: F,
 ) -> UiRect
 where
-    F: FnOnce(&mut FrameContext),
+    F: FnOnce(&mut FrameContext<'_>),
 {
     const HIT_PADDING_PX: f32 = 8.0;
     const EDGE_MARGIN_PX: f32 = 8.0;
@@ -199,10 +267,13 @@ impl OverlayApp {
     /// and pass all other multi-touch gestures through to `/dev/uinput`.
     pub fn run<F>(config: OverlayConfig, mut on_frame: F) -> Result<(), String>
     where
-        F: FnMut(&imgui::Ui, &mut FrameContext) -> Vec<UiRect>,
+        F: FnMut(&imgui::Ui, &mut FrameContext<'_>) -> Vec<UiRect>,
     {
         signal::install_signal_handlers();
-        crate::log_i!("android-surface starting (surface={})...", config.surface_name);
+        crate::log_i!(
+            "android-surface starting (surface={})...",
+            config.surface_name
+        );
 
         let mut composer = SurfaceComposerClient::new()?;
         let display_info = composer.get_display_info()?;
@@ -238,13 +309,15 @@ impl OverlayApp {
             applied_secure,
         )?;
 
-        let mut renderer = match Renderer::new(native_window, surface_size as f32) {
-            Ok(r) => r,
-            Err(e) => {
-                composer.destroy_surface(native_window);
-                return Err(e);
-            }
-        };
+        let mut renderer =
+            match Renderer::new_with_font(native_window, surface_size as f32, &config.font) {
+                Ok(r) => r,
+                Err(e) => {
+                    composer.destroy_surface(native_window);
+                    return Err(e);
+                }
+            };
+        let active_font = renderer.active_font_name().to_string();
 
         let initial_viewport = ScreenViewport {
             orientation,
@@ -266,25 +339,20 @@ impl OverlayApp {
             }
         };
 
-        let mut ctx = FrameContext {
-            width,
-            height,
-            orientation,
-            surface_size,
-            rotated_this_frame: false,
-            input_mode: input_mgr.mode(),
-            running: true,
-            target_fps: config.target_fps.max(1),
-            streamer_mode: applied_hide,
-            hide_from_record: applied_secure,
-        };
+        let input_mode = input_mgr.mode();
+        let mut running = true;
+        let mut target_fps = config.target_fps.max(1);
+        let mut idle_fps = config.idle_fps;
+        let mut streamer_mode = applied_hide;
+        let mut hide_from_record = applied_secure;
 
-        let mut frame_limiter = FrameLimiter::new(ctx.target_fps);
+        let mut idle_ctrl = IdleFpsController::new(config.idle_timeout);
+        let mut last_ui_seq = input_mgr.ui_activity_seq();
+        let mut frame_limiter = FrameLimiter::new(target_fps);
 
-        while ctx.running && !signal::should_shutdown() {
-            frame_limiter.set_target_fps(ctx.target_fps);
+        while running && !signal::should_shutdown() {
             frame_limiter.begin_frame();
-            ctx.rotated_this_frame = false;
+            let mut rotated_this_frame = false;
 
             // Poll display state (internally throttled to 250ms, leak-free).
             if let Ok(info) = composer.get_display_info() {
@@ -306,11 +374,8 @@ impl OverlayApp {
                     width = info.width;
                     height = info.height;
                     orientation = info.orientation;
-
-                    ctx.width = width;
-                    ctx.height = height;
-                    ctx.orientation = orientation;
-                    ctx.rotated_this_frame = true;
+                    rotated_this_frame = true;
+                    idle_ctrl.wake();
 
                     input_mgr.set_viewport(ScreenViewport {
                         orientation,
@@ -332,7 +397,6 @@ impl OverlayApp {
                         ) {
                             native_window = new_win;
                             surface_size = needed_square;
-                            ctx.surface_size = surface_size;
                         } else {
                             break;
                         }
@@ -340,10 +404,11 @@ impl OverlayApp {
                 }
             }
 
-            // Live privacy flag toggles (reuse EGLContext & ImGui state).
-            if ctx.streamer_mode != applied_hide || ctx.hide_from_record != applied_secure {
-                applied_hide = ctx.streamer_mode;
-                applied_secure = ctx.hide_from_record;
+            // Live privacy flag toggles (reuse EGLContext, textures, & ImGui state).
+            if streamer_mode != applied_hide || hide_from_record != applied_secure {
+                applied_hide = streamer_mode;
+                applied_secure = hide_from_record;
+                idle_ctrl.wake();
                 if let Some(new_win) = recreate_surface_preserving_renderer(
                     &mut composer,
                     &mut renderer,
@@ -363,7 +428,47 @@ impl OverlayApp {
                 input_mgr.update_imgui(io);
             });
 
-            let ui_rects = renderer.render_frame(|ui| on_frame(ui, &mut ctx));
+            // Detect UI touch activity to wake immediately from Smart Idle FPS.
+            let cur_ui_seq = input_mgr.ui_activity_seq();
+            if cur_ui_seq != last_ui_seq || input_mgr.is_ui_touch_active() {
+                last_ui_seq = cur_ui_seq;
+                idle_ctrl.wake();
+            }
+
+            let effective_fps = idle_ctrl.effective_fps(target_fps, idle_fps, false);
+            let is_idle = idle_ctrl.is_idle();
+
+            let (ui_rects, keep_awake) = renderer.render_frame(|ui, tex_ops| {
+                let mut ctx = FrameContext {
+                    width,
+                    height,
+                    orientation,
+                    surface_size,
+                    rotated_this_frame,
+                    input_mode,
+                    active_font: &active_font,
+                    effective_fps,
+                    is_idle,
+                    running,
+                    target_fps,
+                    idle_fps,
+                    streamer_mode,
+                    hide_from_record,
+                    keep_awake_requested: false,
+                    textures: tex_ops,
+                };
+
+                let rects = on_frame(ui, &mut ctx);
+
+                running = ctx.running;
+                target_fps = ctx.target_fps.max(1);
+                idle_fps = ctx.idle_fps;
+                streamer_mode = ctx.streamer_mode;
+                hide_from_record = ctx.hide_from_record;
+
+                (rects, ctx.keep_awake_requested)
+            });
+
             input_mgr.set_overlay_state(
                 ScreenViewport {
                     orientation,
@@ -373,10 +478,13 @@ impl OverlayApp {
                 ui_rects,
             );
 
+            // Apply final FPS cap (honoring `ctx.keep_awake()` on the very same frame).
+            let final_fps = idle_ctrl.effective_fps(target_fps, idle_fps, keep_awake);
+            frame_limiter.set_target_fps(final_fps);
             frame_limiter.end_frame();
         }
 
-        // Ordered graceful shutdown: input -> GL/EGL -> SurfaceFlinger.
+        // Ordered graceful shutdown: input -> user GL textures + GL/EGL -> SurfaceFlinger.
         crate::log_i!("android-surface shutting down...");
         input_mgr.shutdown();
         renderer.shutdown();
@@ -419,7 +527,6 @@ mod tests {
 
     #[test]
     fn clamps_offscreen_window_after_rotation() {
-        // Window was at x=1800 in landscape (2400x1080), now rotated to portrait (1080x2400)
         let clamped = clamp_pos_to_screen([1800.0, 200.0], [400.0, 300.0], 1080.0, 2400.0, 8.0);
         assert_eq!(clamped, [672.0, 200.0]);
 

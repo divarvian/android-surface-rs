@@ -17,7 +17,7 @@
 
 use std::ffi::CString;
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::coords::{
@@ -185,6 +185,7 @@ pub struct InputManager {
     virtual_touch: Option<VirtualTouch>,
     overlay_state: Arc<Mutex<OverlayHitState>>,
     ui_pointer: Arc<Mutex<UiPointerState>>,
+    ui_activity_seq: Arc<AtomicU64>,
     shutdown_fd: [RawFd; 2],
     pointer_phase: PointerPhase,
 }
@@ -204,6 +205,7 @@ impl InputManager {
                 ui_rects: Vec::new(),
             })),
             ui_pointer: Arc::new(Mutex::new(UiPointerState::default())),
+            ui_activity_seq: Arc::new(AtomicU64::new(0)),
             shutdown_fd: [-1, -1],
             pointer_phase: PointerPhase::Idle,
         }
@@ -350,6 +352,7 @@ impl InputManager {
                 ui_rects: Vec::new(),
             })),
             ui_pointer: Arc::new(Mutex::new(UiPointerState::default())),
+            ui_activity_seq: Arc::new(AtomicU64::new(0)),
             shutdown_fd,
             pointer_phase: PointerPhase::Idle,
         })
@@ -357,6 +360,16 @@ impl InputManager {
 
     pub fn mode(&self) -> InputMode {
         self.mode
+    }
+
+    /// Monotonic counter incremented whenever a UI touch event is processed.
+    pub fn ui_activity_seq(&self) -> u64 {
+        self.ui_activity_seq.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if the ImGui pointer state machine is currently mid-touch or releasing.
+    pub fn is_ui_touch_active(&self) -> bool {
+        self.pointer_phase != PointerPhase::Idle
     }
 
     /// Update screen orientation/dimensions and active ImGui window rects for hit-testing.
@@ -387,6 +400,7 @@ impl InputManager {
         let running = self.running.clone();
         let overlay_state = self.overlay_state.clone();
         let ui_pointer = self.ui_pointer.clone();
+        let ui_activity_seq = self.ui_activity_seq.clone();
         let devices = self.devices.clone();
         let shutdown_read_fd = self.shutdown_fd[0];
         let mode = self.mode;
@@ -602,7 +616,11 @@ impl InputManager {
                         ptr.x = sx;
                         ptr.y = sy;
                         ptr.down = true;
+                        ui_activity_seq.fetch_add(1, Ordering::Relaxed);
                     } else {
+                        if ptr.down {
+                            ui_activity_seq.fetch_add(1, Ordering::Relaxed);
+                        }
                         ptr.down = false;
                     }
                 }

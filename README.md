@@ -22,6 +22,12 @@ It talks directly to Android's **SurfaceFlinger** (`libgui.so` / `libutils.so`),
   - Automatic **passive read-only fallback** if `/dev/uinput` is unavailable
 - **Android 8 – 17+ Compatibility**
   Per-version C++ mangled symbol patching for `SurfaceComposerClient`, `LayerMetadata`, `Transaction`, and `SurfaceControl`, with proper AArch64 `sret` (`x8`) ABI handling and leak-free `RefBase::decStrong` teardown.
+- **Crisp Android System & Custom TTF Fonts (0 KB Bloat)**
+  Automatically loads `/system/fonts/Roboto-Regular.ttf` (with `NotoSans` / `DroidSans` → ImGui built-in fallback) at native high-DPI pixel sizes, plus `FontSourceConfig::FromFile` and `FontSourceConfig::FromBytes` for custom TTF/OTF fonts.
+- **Smart Idle FPS Power Saving**
+  Automatically throttles rendering (default `Some(15)` FPS after 2 s without UI touch) and wakes instantaneously on touch, rotation, privacy toggles, or `ctx.keep_awake()` for real-time HUD animations.
+- **Synchronous RGBA8 Texture API & Fullscreen `HudCanvas`**
+  Zero-dependency GPU texture uploads (`ctx.create_rgba_texture`, `ctx.update_rgba_texture`, `ctx.destroy_texture` with automatic cleanup on drop) and a clipped fullscreen background HUD helper (`ctx.hud(ui)`: `fps_badge`, `crosshair`, `corner_box`, `text_outlined`, `line`, `rect`, `circle`, `image`).
 - **Live Privacy Controls**
   Supports toggling `FLAG_SECURE` (*Hide from Recording*) and *Streamer Mode* at runtime by swapping only the `EGLSurface` while keeping shaders, font atlas, and UI state intact.
 - **Graceful Cleanup**
@@ -70,7 +76,7 @@ Add `android-surface` to your `Cargo.toml`:
 android-surface = { git = "https://github.com/divarvian/android-surface-rs.git" }
 ```
 
-Create a floating overlay in ~20 lines of Rust (see [`examples/minimal.rs`](examples/minimal.rs)):
+Create a floating overlay in ~20 lines of Rust (see [`examples/minimal.rs`](examples/minimal.rs) and [`examples/hud.rs`](examples/hud.rs)):
 
 ```rust
 use android_surface::{collapsible_window, OverlayApp, OverlayConfig, WindowLayoutState};
