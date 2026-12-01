@@ -47,7 +47,10 @@ impl TextureStore {
         Ok(expected)
     }
 
-    /// Upload a new RGBA8 texture to OpenGL ES 3 and register it with ImGui.
+    /// Upload a new sRGB RGBA8 texture (`GL_SRGB8_ALPHA8`) to OpenGL ES 3 and register it with ImGui.
+    ///
+    /// Uses `SRGB8_ALPHA8` so `imgui_glow_renderer::AutoRenderer`'s `OUTPUT_SRGB` shader
+    /// preserves true PNG/sRGB colors without double-gamma washout.
     pub fn create_rgba(
         &mut self,
         renderer: &mut imgui_glow_renderer::AutoRenderer,
@@ -87,7 +90,7 @@ impl TextureStore {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA as i32,
+                glow::SRGB8_ALPHA8 as i32,
                 width as i32,
                 height as i32,
                 0,
@@ -148,7 +151,7 @@ impl TextureStore {
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
-                    glow::RGBA as i32,
+                    glow::SRGB8_ALPHA8 as i32,
                     width as i32,
                     height as i32,
                     0,

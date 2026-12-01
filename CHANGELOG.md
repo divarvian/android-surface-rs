@@ -7,6 +7,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-01
+
+### Fixed
+- Upload user RGBA8 textures with `GL_SRGB8_ALPHA8` internal format in `TextureStore` so `imgui_glow_renderer::AutoRenderer`'s sRGB output shader preserves accurate colors instead of double-gamma washing images toward white.
+
 ## [0.6.0] - 2026-12-01
 
 ### Added
