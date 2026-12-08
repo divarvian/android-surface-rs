@@ -33,7 +33,7 @@
 //! }
 //! ```
 
-/// Crate version string from `Cargo.toml` (e.g. `"0.6.0"`).
+/// Crate version string from `Cargo.toml` (e.g. `"0.7.0"`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[macro_use]
@@ -60,4 +60,4 @@ pub use render::{
     FontGlyphPreset, FontSourceConfig, Renderer, TextureOps, ThemePalette, ThemePreset,
     UiFontConfig,
 };
-pub use window::{ANativeWindow, DisplayInfo, SurfaceComposerClient};
+pub use window::{ANativeWindow, DisplayInfo, NativeWindowHandle, SurfaceComposerClient};

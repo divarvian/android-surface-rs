@@ -199,6 +199,9 @@ enum ActiveGesture {
 struct InjectedSlot {
     gesture: ActiveGesture,
     tid: i32,
+    /// Queued replacement gesture waiting for one MT-B lift frame (`ABS_MT_TRACKING_ID = -1`)
+    /// so an active virtual slot never jumps directly from one tracking ID to another.
+    pending_after_lift: Option<(ActiveGesture, i32)>,
 }
 
 impl Default for InjectedSlot {
@@ -206,6 +209,7 @@ impl Default for InjectedSlot {
         Self {
             gesture: ActiveGesture::None,
             tid: -1,
+            pending_after_lift: None,
         }
     }
 }
@@ -237,6 +241,43 @@ impl InjectionEngine {
         tid
     }
 
+    /// Pick an inactive slot for a new timed `Tap` / `Swipe`; if every slot is busy,
+    /// prefer reusing a slot running a timed gesture before falling back to slot 0.
+    fn pick_slot_for_timed(&self) -> usize {
+        if let Some(free) = self.slots.iter().position(|s| {
+            matches!(s.gesture, ActiveGesture::None) && s.pending_after_lift.is_none()
+        }) {
+            return free;
+        }
+        if let Some(timed) = self.slots.iter().position(|s| {
+            matches!(
+                s.gesture,
+                ActiveGesture::Tap { .. } | ActiveGesture::Swipe { .. }
+            )
+        }) {
+            return timed;
+        }
+        0
+    }
+
+    /// Assign `gesture` to `slot_idx` while preserving Linux MT Protocol Type B:
+    /// if the slot currently holds an active contact, schedule one lift frame
+    /// (`active = false` / `ABS_MT_TRACKING_ID = -1`) before activating the new tracking ID.
+    fn assign_slot(&mut self, slot_idx: usize, gesture: ActiveGesture) {
+        let tid = self.alloc_tid();
+        let slot = &mut self.slots[slot_idx];
+        let is_active = !matches!(slot.gesture, ActiveGesture::None);
+        if is_active || slot.pending_after_lift.is_some() {
+            slot.gesture = ActiveGesture::None;
+            slot.tid = -1;
+            slot.pending_after_lift = Some((gesture, tid));
+        } else {
+            slot.gesture = gesture;
+            slot.tid = tid;
+            slot.pending_after_lift = None;
+        }
+    }
+
     /// Apply queued commands from [`TouchInjector`]. Returns `true` if state changed.
     pub fn apply_commands(&mut self, cmds: &[InjectCommand], now: Instant) -> bool {
         let mut changed = false;
@@ -244,16 +285,16 @@ impl InjectionEngine {
             changed = true;
             match *cmd {
                 InjectCommand::Tap { x, y, hold } => {
-                    let tid = self.alloc_tid();
-                    self.slots[0] = InjectedSlot {
-                        gesture: ActiveGesture::Tap {
+                    let idx = self.pick_slot_for_timed();
+                    self.assign_slot(
+                        idx,
+                        ActiveGesture::Tap {
                             x,
                             y,
                             started: now,
                             hold,
                         },
-                        tid,
-                    };
+                    );
                 }
                 InjectCommand::Swipe {
                     x1,
@@ -262,9 +303,10 @@ impl InjectionEngine {
                     y2,
                     duration,
                 } => {
-                    let tid = self.alloc_tid();
-                    self.slots[0] = InjectedSlot {
-                        gesture: ActiveGesture::Swipe {
+                    let idx = self.pick_slot_for_timed();
+                    self.assign_slot(
+                        idx,
+                        ActiveGesture::Swipe {
                             x1,
                             y1,
                             x2,
@@ -272,19 +314,19 @@ impl InjectionEngine {
                             started: now,
                             duration,
                         },
-                        tid,
-                    };
+                    );
                 }
                 InjectCommand::Down { finger_id, x, y } => {
-                    let tid = self.alloc_tid();
-                    self.slots[finger_id] = InjectedSlot {
-                        gesture: ActiveGesture::Manual { x, y },
-                        tid,
-                    };
+                    self.assign_slot(finger_id, ActiveGesture::Manual { x, y });
                 }
                 InjectCommand::Move { finger_id, x, y } => {
-                    if matches!(self.slots[finger_id].gesture, ActiveGesture::Manual { .. }) {
-                        self.slots[finger_id].gesture = ActiveGesture::Manual { x, y };
+                    let slot = &mut self.slots[finger_id];
+                    if matches!(slot.gesture, ActiveGesture::Manual { .. }) {
+                        slot.gesture = ActiveGesture::Manual { x, y };
+                    } else if let Some((ActiveGesture::Manual { .. }, tid)) =
+                        slot.pending_after_lift
+                    {
+                        slot.pending_after_lift = Some((ActiveGesture::Manual { x, y }, tid));
                     }
                 }
                 InjectCommand::Up { finger_id } => {
@@ -298,19 +340,21 @@ impl InjectionEngine {
         changed
     }
 
-    /// Returns `true` if any timed `Tap` or `Swipe` needs periodic `poll()` wakeups.
+    /// Returns `true` if any timed `Tap`, `Swipe`, or pending MT-B lift-and-repress
+    /// needs periodic `poll()` wakeups.
     pub fn has_timed_gesture(&self) -> bool {
         self.slots.iter().any(|s| {
-            matches!(
-                s.gesture,
-                ActiveGesture::Tap { .. } | ActiveGesture::Swipe { .. }
-            )
+            s.pending_after_lift.is_some()
+                || matches!(
+                    s.gesture,
+                    ActiveGesture::Tap { .. } | ActiveGesture::Swipe { .. }
+                )
         })
     }
 
     /// Advance timed gestures to `now` and write active injected fingers into
     /// `virt_fingers[PHYSICAL_VIRTUAL_SLOTS..MAX_VIRTUAL_SLOTS]`.
-    /// Returns `true` if any injected slot is active or finished on this tick.
+    /// Returns `true` if any injected slot is active, lifting, or finished on this tick.
     pub fn step_into(
         &mut self,
         now: Instant,
@@ -323,7 +367,22 @@ impl InjectionEngine {
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             let vslot = PHYSICAL_VIRTUAL_SLOTS + idx;
             match slot.gesture {
-                ActiveGesture::None => {}
+                ActiveGesture::None => {
+                    if let Some((mut next_gesture, next_tid)) = slot.pending_after_lift.take() {
+                        // Emit one clean lift frame (`virt_fingers[vslot].active == false`)
+                        // on this tick, then activate the queued replacement on the next tick.
+                        touched = true;
+                        match &mut next_gesture {
+                            ActiveGesture::Tap { started, .. }
+                            | ActiveGesture::Swipe { started, .. } => {
+                                *started = now;
+                            }
+                            ActiveGesture::Manual { .. } | ActiveGesture::None => {}
+                        }
+                        slot.gesture = next_gesture;
+                        slot.tid = next_tid;
+                    }
+                }
                 ActiveGesture::Tap {
                     x,
                     y,
@@ -470,5 +529,76 @@ mod tests {
         assert!(fingers[PHYSICAL_VIRTUAL_SLOTS].active);
         assert_eq!(fingers[PHYSICAL_VIRTUAL_SLOTS].x, 500);
         assert_eq!(fingers[PHYSICAL_VIRTUAL_SLOTS].y, 500);
+    }
+
+    #[test]
+    fn injection_engine_picks_inactive_slot_and_emits_lift_frame_before_reuse() {
+        let mut eng = InjectionEngine::default();
+        let t0 = Instant::now();
+        let vp = ScreenViewport {
+            orientation: 0,
+            width: 1000,
+            height: 2000,
+        };
+
+        // 1st tap takes slot 0 (virtual slot 8)
+        eng.apply_commands(
+            &[InjectCommand::Tap {
+                x: 200.0,
+                y: 400.0,
+                hold: Duration::from_millis(100),
+            }],
+            t0,
+        );
+        // 2nd overlapping tap picks inactive slot 1 (virtual slot 9) instead of clobbering slot 0
+        eng.apply_commands(
+            &[InjectCommand::Tap {
+                x: 800.0,
+                y: 1600.0,
+                hold: Duration::from_millis(100),
+            }],
+            t0,
+        );
+
+        let mut f1 = [VirtualFinger::default(); MAX_VIRTUAL_SLOTS];
+        eng.step_into(t0 + Duration::from_millis(10), vp, 1000, 2000, &mut f1);
+        assert!(f1[PHYSICAL_VIRTUAL_SLOTS].active);
+        assert_eq!(f1[PHYSICAL_VIRTUAL_SLOTS].x, 200);
+        assert!(f1[PHYSICAL_VIRTUAL_SLOTS + 1].active);
+        assert_eq!(f1[PHYSICAL_VIRTUAL_SLOTS + 1].x, 800);
+        let orig_tid0 = f1[PHYSICAL_VIRTUAL_SLOTS].tracking_id;
+        assert_ne!(orig_tid0, f1[PHYSICAL_VIRTUAL_SLOTS + 1].tracking_id);
+
+        // 3rd overlapping tap when all slots are busy must reuse slot 0 via a clean lift frame first!
+        let t_reuse = t0 + Duration::from_millis(20);
+        eng.apply_commands(
+            &[InjectCommand::Tap {
+                x: 500.0,
+                y: 1000.0,
+                hold: Duration::from_millis(50),
+            }],
+            t_reuse,
+        );
+        assert!(eng.has_timed_gesture());
+
+        // Tick A: slot 0 MUST be inactive (lift frame -> ABS_MT_TRACKING_ID = -1) while slot 1 stays down
+        let mut f_lift = [VirtualFinger::default(); MAX_VIRTUAL_SLOTS];
+        assert!(eng.step_into(t_reuse, vp, 1000, 2000, &mut f_lift));
+        assert!(!f_lift[PHYSICAL_VIRTUAL_SLOTS].active);
+        assert!(f_lift[PHYSICAL_VIRTUAL_SLOTS + 1].active);
+
+        // Tick B: slot 0 now comes down with a new tracking ID at (500, 1000)
+        let mut f_new = [VirtualFinger::default(); MAX_VIRTUAL_SLOTS];
+        assert!(eng.step_into(
+            t_reuse + Duration::from_millis(8),
+            vp,
+            1000,
+            2000,
+            &mut f_new
+        ));
+        assert!(f_new[PHYSICAL_VIRTUAL_SLOTS].active);
+        assert_eq!(f_new[PHYSICAL_VIRTUAL_SLOTS].x, 500);
+        assert_eq!(f_new[PHYSICAL_VIRTUAL_SLOTS].y, 1000);
+        assert_ne!(f_new[PHYSICAL_VIRTUAL_SLOTS].tracking_id, orig_tid0);
     }
 }

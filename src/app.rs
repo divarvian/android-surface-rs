@@ -10,6 +10,7 @@
 //! - Live `FLAG_SECURE` / Streamer Mode toggling & `SIGINT`/`SIGTERM` graceful shutdown
 
 use std::ffi::CString;
+use std::os::raw::c_char;
 use std::time::Duration;
 
 use crate::frame_limiter::{FrameLimiter, IdleFpsController};
@@ -17,7 +18,7 @@ use crate::hud::HudCanvas;
 use crate::input::{InputManager, InputMode, ScreenViewport, TouchInjector, UiRect};
 use crate::render::{Renderer, TextureOps, ThemePreset, UiFontConfig};
 use crate::signal;
-use crate::window::{ANativeWindow, SurfaceComposerClient};
+use crate::window::{NativeWindowHandle, SurfaceComposerClient};
 
 const DEFAULT_HIT_PADDING_PX: f32 = 8.0;
 const EDGE_MARGIN_PX: f32 = 8.0;
@@ -42,6 +43,9 @@ pub struct OverlayConfig {
     pub font: UiFontConfig,
     /// Initial color theme preset (can also be changed live via `ctx.theme`).
     pub theme: ThemePreset,
+    /// Mirror overlay onto secondary/virtual displays via `mirrorSurface` (Android 13-17+,
+    /// default: `false`).
+    pub mirror_displays: bool,
 }
 
 impl Default for OverlayConfig {
@@ -55,6 +59,7 @@ impl Default for OverlayConfig {
             hide_from_record: false,
             font: UiFontConfig::default(),
             theme: ThemePreset::default(),
+            mirror_displays: false,
         }
     }
 }
@@ -96,9 +101,11 @@ pub struct FrameContext<'a> {
     pub hide_from_record: bool,
     /// Live color theme preset (mutating updates ImGui colors immediately on next frame).
     pub theme: ThemePreset,
+    /// Live toggle for secondary/virtual display mirroring (Android 13-17+).
+    pub mirror_displays: bool,
 
     keep_awake_requested: bool,
-    hit_rects: Vec<UiRect>,
+    hit_rects: &'a mut Vec<UiRect>,
     textures: TextureOps<'a>,
     injector: &'a TouchInjector,
 }
@@ -262,7 +269,31 @@ where
         imgui::sys::ImGuiCond_Once as imgui::sys::ImGuiCond
     };
 
-    let c_title = CString::new(title).unwrap_or_else(|_| CString::new("Overlay").unwrap());
+    /// RAII guard ensuring `igEnd()` always matches `igBegin()`, even if `body` unwinds.
+    struct BeginWindowGuard;
+    impl Drop for BeginWindowGuard {
+        fn drop(&mut self) {
+            unsafe {
+                imgui::sys::igEnd();
+            }
+        }
+    }
+
+    // Avoid per-frame heap allocation for normal window titles (< 128 bytes, no interior NUL).
+    let mut stack_title = [0u8; 128];
+    let heap_title: Option<CString>;
+    let title_ptr: *const c_char =
+        if title.len() < stack_title.len() && !title.as_bytes().contains(&0) {
+            stack_title[..title.len()].copy_from_slice(title.as_bytes());
+            stack_title[title.len()] = 0;
+            heap_title = None;
+            stack_title.as_ptr() as *const c_char
+        } else {
+            let cs = CString::new(title).unwrap_or_else(|_| CString::new("Overlay").unwrap());
+            let ptr = cs.as_ptr();
+            heap_title = Some(cs);
+            ptr
+        };
 
     let rect = unsafe {
         imgui::sys::igSetNextWindowPos(
@@ -287,7 +318,9 @@ where
             std::ptr::null_mut(),
         );
 
-        let expanded = imgui::sys::igBegin(c_title.as_ptr(), std::ptr::null_mut(), 0);
+        let expanded = imgui::sys::igBegin(title_ptr, std::ptr::null_mut(), 0);
+        let _end_guard = BeginWindowGuard;
+        drop(heap_title);
 
         let mut win_pos = imgui::sys::ImVec2 { x: 0.0, y: 0.0 };
         let mut win_size = imgui::sys::ImVec2 { x: 0.0, y: 0.0 };
@@ -300,8 +333,6 @@ where
             layout.size = [win_size.x, win_size.y];
             body(ctx);
         }
-
-        imgui::sys::igEnd();
 
         UiRect::new(win_pos.x, win_pos.y, win_size.x, win_size.y).expanded(DEFAULT_HIT_PADDING_PX)
     };
@@ -386,6 +417,7 @@ impl OverlayApp {
         let mut applied_hide = config.streamer_mode;
         let mut applied_secure = config.hide_from_record;
         let mut applied_theme = config.theme;
+        let mut applied_mirror = config.mirror_displays;
 
         let mut native_window = composer.create_surface(
             &config.surface_name,
@@ -394,6 +426,9 @@ impl OverlayApp {
             applied_hide,
             applied_secure,
         )?;
+        if applied_mirror {
+            composer.set_mirror_enabled(true);
+        }
 
         let mut renderer =
             match Renderer::new_with_font(native_window, surface_size as f32, &config.font) {
@@ -408,6 +443,7 @@ impl OverlayApp {
         if matches!(config.font.source, crate::FontSourceConfig::FromBytes(_)) {
             config.font.source = crate::FontSourceConfig::Builtin;
         }
+        renderer.set_viewport(width, height);
         renderer.apply_theme(applied_theme);
         let active_font = renderer.active_font_name().to_string();
 
@@ -439,11 +475,13 @@ impl OverlayApp {
         let mut streamer_mode = applied_hide;
         let mut hide_from_record = applied_secure;
         let mut theme = applied_theme;
+        let mut mirror_displays = applied_mirror;
         let mut last_hit_rect_count = 0usize;
 
         let mut idle_ctrl = IdleFpsController::new(config.idle_timeout);
         let mut last_ui_seq = input_mgr.ui_activity_seq();
         let mut frame_limiter = FrameLimiter::new(target_fps);
+        let mut hit_rects_buf: Vec<UiRect> = Vec::with_capacity(8);
 
         while running && !signal::should_shutdown() {
             frame_limiter.begin_frame();
@@ -496,6 +534,8 @@ impl OverlayApp {
                             break;
                         }
                     }
+
+                    renderer.set_viewport(width, height);
                 }
             }
 
@@ -535,6 +575,15 @@ impl OverlayApp {
                 }
             }
 
+            // Live secondary/virtual display mirroring (throttled to 1s internally).
+            if mirror_displays != applied_mirror {
+                applied_mirror = mirror_displays;
+                composer.set_mirror_enabled(applied_mirror);
+            }
+            if applied_mirror {
+                composer.process_mirror_displays(native_window);
+            }
+
             renderer.with_imgui_io(|io| {
                 input_mgr.update_imgui(io);
             });
@@ -549,7 +598,8 @@ impl OverlayApp {
             let effective_fps = idle_ctrl.effective_fps(target_fps, idle_fps, false);
             let is_idle = idle_ctrl.is_idle();
 
-            let (ui_rects, keep_awake) = renderer.render_frame(|ui, tex_ops| {
+            hit_rects_buf.clear();
+            let keep_awake = renderer.render_frame(|ui, tex_ops| {
                 let mut ctx = FrameContext {
                     width,
                     height,
@@ -567,8 +617,9 @@ impl OverlayApp {
                     streamer_mode,
                     hide_from_record,
                     theme,
+                    mirror_displays,
                     keep_awake_requested: false,
-                    hit_rects: Vec::with_capacity(4),
+                    hit_rects: &mut hit_rects_buf,
                     textures: tex_ops,
                     injector: &touch_injector,
                 };
@@ -581,18 +632,19 @@ impl OverlayApp {
                 streamer_mode = ctx.streamer_mode;
                 hide_from_record = ctx.hide_from_record;
                 theme = ctx.theme;
+                mirror_displays = ctx.mirror_displays;
 
-                (ctx.hit_rects, ctx.keep_awake_requested)
+                ctx.keep_awake_requested
             });
 
-            last_hit_rect_count = ui_rects.len();
+            last_hit_rect_count = hit_rects_buf.len();
             input_mgr.set_overlay_state(
                 ScreenViewport {
                     orientation,
                     width,
                     height,
                 },
-                ui_rects,
+                &hit_rects_buf,
             );
 
             // Apply final FPS cap (honoring `ctx.keep_awake()` on the very same frame).
@@ -613,12 +665,12 @@ impl OverlayApp {
 fn recreate_surface_preserving_renderer(
     composer: &mut SurfaceComposerClient,
     renderer: &mut Renderer,
-    old_window: *mut ANativeWindow,
+    old_window: NativeWindowHandle,
     surface_name: &str,
     surface_size: i32,
     hide: bool,
     secure: bool,
-) -> Option<*mut ANativeWindow> {
+) -> Option<NativeWindowHandle> {
     let new_window =
         match composer.create_surface(surface_name, surface_size, surface_size, hide, secure) {
             Ok(w) => w,

@@ -176,21 +176,48 @@ impl VirtualTouch {
         })
     }
 
+    fn ioctl_int(fd: RawFd, req: u32, val: c_int, label: &str) -> Result<(), String> {
+        let rc = unsafe { libc::ioctl(fd, ioctl_req(req), val) };
+        if rc < 0 {
+            return Err(format!(
+                "{} failed: {}",
+                label,
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
     fn configure_device(
         fd: RawFd,
         primary_fd: RawFd,
         max_x: i32,
         max_y: i32,
     ) -> Result<(), String> {
+        // Direct touchscreen property (required by Android TouchInputMapper)
+        Self::ioctl_int(
+            fd,
+            UI_SET_PROPBIT,
+            INPUT_PROP_DIRECT,
+            "UI_SET_PROPBIT(DIRECT)",
+        )?;
+
+        // Key events
+        Self::ioctl_int(fd, UI_SET_EVBIT, EV_KEY as c_int, "UI_SET_EVBIT(EV_KEY)")?;
+        Self::ioctl_int(
+            fd,
+            UI_SET_KEYBIT,
+            BTN_TOUCH as c_int,
+            "UI_SET_KEYBIT(BTN_TOUCH)",
+        )?;
+        Self::ioctl_int(
+            fd,
+            UI_SET_KEYBIT,
+            BTN_TOOL_FINGER as c_int,
+            "UI_SET_KEYBIT(BTN_TOOL_FINGER)",
+        )?;
+
         unsafe {
-            // Direct touchscreen property (required by Android TouchInputMapper)
-            libc::ioctl(fd, ioctl_req(UI_SET_PROPBIT), INPUT_PROP_DIRECT);
-
-            // Key events
-            libc::ioctl(fd, ioctl_req(UI_SET_EVBIT), EV_KEY as c_int);
-            libc::ioctl(fd, ioctl_req(UI_SET_KEYBIT), BTN_TOUCH as c_int);
-            libc::ioctl(fd, ioctl_req(UI_SET_KEYBIT), BTN_TOOL_FINGER as c_int);
-
             // Mirror extra keybits from primary device (e.g. wakeup/gesture keys)
             let mut key_bits = [0u8; 96];
             let klen = libc::ioctl(
@@ -207,8 +234,15 @@ impl VirtualTouch {
                     for bit in 0..8 {
                         if (b & (1 << bit)) != 0 {
                             let code = (byte_idx * 8 + bit) as c_int;
-                            if code != BTN_TOUCH as c_int && code != BTN_TOOL_FINGER as c_int {
-                                libc::ioctl(fd, ioctl_req(UI_SET_KEYBIT), code);
+                            if code != BTN_TOUCH as c_int
+                                && code != BTN_TOOL_FINGER as c_int
+                                && libc::ioctl(fd, ioctl_req(UI_SET_KEYBIT), code) < 0
+                            {
+                                crate::log_d!(
+                                    "Optional UI_SET_KEYBIT({}) ignored: {}",
+                                    code,
+                                    std::io::Error::last_os_error()
+                                );
                             }
                         }
                     }
@@ -217,23 +251,30 @@ impl VirtualTouch {
 
             // Randomized phys string
             let phys = CString::new(random_ident("ts_")).unwrap();
-            libc::ioctl(fd, ioctl_req(UI_SET_PHYS), phys.as_ptr());
-
-            // Absolute axes (MT Protocol Type B + single-touch fallback)
-            libc::ioctl(fd, ioctl_req(UI_SET_EVBIT), EV_ABS as c_int);
-            for &abs in &[
-                ABS_X,
-                ABS_Y,
-                ABS_MT_SLOT,
-                ABS_MT_POSITION_X,
-                ABS_MT_POSITION_Y,
-                ABS_MT_TRACKING_ID,
-                ABS_MT_TOUCH_MAJOR,
-                ABS_MT_WIDTH_MAJOR,
-            ] {
-                libc::ioctl(fd, ioctl_req(UI_SET_ABSBIT), abs as c_int);
+            if libc::ioctl(fd, ioctl_req(UI_SET_PHYS), phys.as_ptr()) < 0 {
+                return Err(format!(
+                    "UI_SET_PHYS failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
+        }
 
+        // Absolute axes (MT Protocol Type B + single-touch fallback)
+        Self::ioctl_int(fd, UI_SET_EVBIT, EV_ABS as c_int, "UI_SET_EVBIT(EV_ABS)")?;
+        for &(abs, name) in &[
+            (ABS_X, "ABS_X"),
+            (ABS_Y, "ABS_Y"),
+            (ABS_MT_SLOT, "ABS_MT_SLOT"),
+            (ABS_MT_POSITION_X, "ABS_MT_POSITION_X"),
+            (ABS_MT_POSITION_Y, "ABS_MT_POSITION_Y"),
+            (ABS_MT_TRACKING_ID, "ABS_MT_TRACKING_ID"),
+            (ABS_MT_TOUCH_MAJOR, "ABS_MT_TOUCH_MAJOR"),
+            (ABS_MT_WIDTH_MAJOR, "ABS_MT_WIDTH_MAJOR"),
+        ] {
+            Self::ioctl_int(fd, UI_SET_ABSBIT, abs as c_int, name)?;
+        }
+
+        unsafe {
             let mut ui_dev: UinputUserDev = std::mem::zeroed();
             let dev_name = random_ident("input_");
             for (i, b) in dev_name.bytes().take(UINPUT_MAX_NAME_SIZE - 1).enumerate() {
@@ -306,6 +347,10 @@ impl VirtualTouch {
 
     /// Synchronize all passthrough finger slots to `/dev/uinput` in a single
     /// atomic `write()` syscall using MT Protocol Type B.
+    ///
+    /// Internal tracking state (`prev_tid`, `prev_any_down`) is only committed
+    /// after the kernel write succeeds so transient `EAGAIN` errors never desync
+    /// Android's InputReader slot state.
     pub fn sync_fingers(&mut self, fingers: &[VirtualFinger; MAX_VIRTUAL_SLOTS]) {
         if self.fd < 0 {
             return;
@@ -328,6 +373,7 @@ impl VirtualTouch {
                 }
             };
 
+        let mut next_tid = self.prev_tid;
         let mut any_active = false;
         let mut dirty = false;
 
@@ -336,7 +382,7 @@ impl VirtualTouch {
                 any_active = true;
                 dirty = true;
                 push(&mut buf, &mut count, EV_ABS, ABS_MT_SLOT, slot as i32);
-                if self.prev_tid[slot] != finger.tracking_id {
+                if next_tid[slot] != finger.tracking_id {
                     push(
                         &mut buf,
                         &mut count,
@@ -344,7 +390,7 @@ impl VirtualTouch {
                         ABS_MT_TRACKING_ID,
                         finger.tracking_id,
                     );
-                    self.prev_tid[slot] = finger.tracking_id;
+                    next_tid[slot] = finger.tracking_id;
                 }
                 push(
                     &mut buf,
@@ -369,11 +415,11 @@ impl VirtualTouch {
                         finger.touch_major.clamp(1, 255),
                     );
                 }
-            } else if self.prev_tid[slot] != -1 {
+            } else if next_tid[slot] != -1 {
                 dirty = true;
                 push(&mut buf, &mut count, EV_ABS, ABS_MT_SLOT, slot as i32);
                 push(&mut buf, &mut count, EV_ABS, ABS_MT_TRACKING_ID, -1);
-                self.prev_tid[slot] = -1;
+                next_tid[slot] = -1;
             }
         }
 
@@ -386,13 +432,50 @@ impl VirtualTouch {
             push(&mut buf, &mut count, EV_KEY, BTN_TOOL_FINGER, 0);
             dirty = true;
         }
-        self.prev_any_down = any_active;
 
         if dirty && count > 0 {
             push(&mut buf, &mut count, EV_SYN, SYN_REPORT, 0);
             let byte_len = count * std::mem::size_of::<InputEvent>();
-            unsafe {
-                libc::write(self.fd, buf.as_ptr() as *const libc::c_void, byte_len);
+            let mut written_total = 0usize;
+            let mut eagain_retries = 0u32;
+            let mut write_ok = true;
+
+            while written_total < byte_len {
+                let ptr = unsafe {
+                    (buf.as_ptr() as *const u8).add(written_total) as *const libc::c_void
+                };
+                let n = unsafe { libc::write(self.fd, ptr, byte_len - written_total) };
+                if n > 0 {
+                    written_total += n as usize;
+                } else if n < 0 {
+                    let errno = std::io::Error::last_os_error().raw_os_error();
+                    if errno == Some(libc::EINTR) {
+                        continue;
+                    }
+                    if (errno == Some(libc::EAGAIN) || errno == Some(libc::EWOULDBLOCK))
+                        && eagain_retries < 3
+                    {
+                        eagain_retries += 1;
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    crate::log_w!(
+                        "uinput write failed ({}/{} bytes): {}",
+                        written_total,
+                        byte_len,
+                        std::io::Error::last_os_error()
+                    );
+                    write_ok = false;
+                    break;
+                } else {
+                    write_ok = false;
+                    break;
+                }
+            }
+
+            if write_ok {
+                self.prev_tid = next_tid;
+                self.prev_any_down = any_active;
             }
         }
     }
@@ -456,5 +539,46 @@ mod tests {
         assert_eq!(eviocgabs(ABS_MT_POSITION_X), 0x8018_4575);
         assert_eq!(eviocgabs(ABS_MT_POSITION_Y), 0x8018_4576);
         assert_eq!(eviocgbit(EV_ABS as u32, 128), 0x8080_4523);
+    }
+
+    #[test]
+    fn sync_fingers_commits_state_only_when_write_succeeds() {
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+
+        let mut vt = VirtualTouch {
+            fd: fds[1],
+            max_x: 1000,
+            max_y: 2000,
+            prev_tid: [-1; MAX_VIRTUAL_SLOTS],
+            prev_any_down: false,
+        };
+
+        let mut fingers = [VirtualFinger::default(); MAX_VIRTUAL_SLOTS];
+        fingers[0] = VirtualFinger {
+            active: true,
+            tracking_id: 42,
+            x: 250,
+            y: 500,
+            touch_major: 10,
+        };
+
+        // Pipe open -> write succeeds and state commits.
+        vt.sync_fingers(&fingers);
+        assert_eq!(vt.prev_tid[0], 42);
+        assert!(vt.prev_any_down);
+
+        // Close read end so subsequent write fails with EPIPE; disable Drop's ioctl/close cleanly after.
+        unsafe { libc::close(fds[0]) };
+        let empty = [VirtualFinger::default(); MAX_VIRTUAL_SLOTS];
+        // Ignore SIGPIPE in test process if needed? Better: close write end first so write returns EBADF!
+        unsafe { libc::close(fds[1]) };
+        vt.sync_fingers(&empty);
+        // Write failed (EBADF) -> previous state must NOT be overwritten.
+        assert_eq!(vt.prev_tid[0], 42);
+        assert!(vt.prev_any_down);
+
+        // Prevent Drop from closing the already-closed fd.
+        vt.fd = -1;
     }
 }

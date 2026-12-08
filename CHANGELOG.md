@@ -7,6 +7,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-07
+
+### Added
+- Full Android 17 (SDK 37 / codename) `SurfaceFlinger` compatibility: `createSurface` with `const gui::LayerMetadata&`, namespace-isolated `LayerMetadata` ctor/dtor/`setInt32`, `setTrustedOverlay` v2, and multi-display mirroring support.
+- Expanded `OpaqueStorage` buffer capacity to 2048 bytes for newer Android native objects.
+
+### Changed
+- `build.sh` automatically reuses workspace-level `.cargo-target` when present alongside sibling crates (standalone clones continue using local `target/`).
+
 ## [0.6.1] - 2026-12-01
 
 ### Fixed

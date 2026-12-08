@@ -4,6 +4,9 @@
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -d "$SCRIPT_DIR/../android-research-surface-rs" ]; then
+  export CARGO_TARGET_DIR="$(cd "$SCRIPT_DIR/.." && pwd)/.cargo-target"
+fi
 ARCH="arm64"
 MODE="release"
 DO_UPX=0
@@ -119,7 +122,7 @@ echo "[INFO] Building with cargo..."
 cd "$SCRIPT_DIR"
 cargo "${CARGO_ARGS[@]}" || { echo "[ERROR] Build failed."; exit 1; }
 
-BIN_PATH="$SCRIPT_DIR/target/$TARGET/$MODE/android-surface"
+BIN_PATH="${CARGO_TARGET_DIR:-$SCRIPT_DIR/target}/$TARGET/$MODE/android-surface"
 echo "[SUCCESS] Build completed: $BIN_PATH"
 ls -lh "$BIN_PATH"
 file "$BIN_PATH"

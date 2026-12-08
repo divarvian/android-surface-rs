@@ -1,10 +1,21 @@
 //! Zero-dependency `key = value` configuration persistence (`ConfigStore`).
 //!
-//! Writes atomically via a temporary sibling file + rename so settings are never
-//! corrupted on unexpected termination or power loss.
+//! Writes atomically via a unique sibling temporary file + `fsync` + rename so
+//! settings are never corrupted on unexpected termination or power loss.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+fn sanitize_single_line(s: &str) -> String {
+    s.chars().filter(|&c| c != '\r' && c != '\n').collect()
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".tmp.{}", std::process::id()));
+    PathBuf::from(os)
+}
 
 /// Human-readable `key = value` persistent configuration store.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,7 +67,8 @@ impl ConfigStore {
         out
     }
 
-    /// Atomically write configuration to `path` (creates parent dirs if needed).
+    /// Atomically write configuration to `path` (creates parent dirs if needed,
+    /// writes to `<path>.tmp.<pid>`, calls `sync_all()`, then renames into place).
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -66,16 +78,30 @@ impl ConfigStore {
             }
         }
 
-        let tmp_path = path.with_extension("conf.tmp");
+        let tmp_path = temp_path_for(path);
         let body = self.serialize();
-        std::fs::write(&tmp_path, body)
-            .map_err(|e| format!("Failed to write temp config {:?}: {}", tmp_path, e))?;
-        std::fs::rename(&tmp_path, path).map_err(|e| {
-            format!(
+
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create temp config {:?}: {}", tmp_path, e))?;
+        if let Err(e) = file
+            .write_all(body.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to write/sync temp config {:?}: {}",
+                tmp_path, e
+            ));
+        }
+        drop(file);
+
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
                 "Failed to rename config {:?} -> {:?}: {}",
                 tmp_path, path, e
-            )
-        })?;
+            ));
+        }
         Ok(())
     }
 
@@ -108,25 +134,37 @@ impl ConfigStore {
             .unwrap_or(default)
     }
 
+    /// Store a string entry, stripping `\r` and `\n` so values cannot inject new lines.
     pub fn set_str(&mut self, key: &str, value: impl Into<String>) {
-        self.entries.insert(key.to_string(), value.into());
+        let clean_key = sanitize_single_line(key);
+        let raw_val = value.into();
+        let clean_val = sanitize_single_line(&raw_val);
+        if !clean_key.is_empty() {
+            self.entries.insert(clean_key, clean_val);
+        }
     }
 
     pub fn set_bool(&mut self, key: &str, value: bool) {
-        self.entries.insert(
-            key.to_string(),
-            if value { "true" } else { "false" }.to_string(),
-        );
+        let clean_key = sanitize_single_line(key);
+        if !clean_key.is_empty() {
+            self.entries
+                .insert(clean_key, if value { "true" } else { "false" }.to_string());
+        }
     }
 
     pub fn set_u32(&mut self, key: &str, value: u32) {
-        self.entries.insert(key.to_string(), value.to_string());
+        let clean_key = sanitize_single_line(key);
+        if !clean_key.is_empty() {
+            self.entries.insert(clean_key, value.to_string());
+        }
     }
 
     pub fn set_f32(&mut self, key: &str, value: f32) {
         if value.is_finite() {
-            self.entries
-                .insert(key.to_string(), format!("{:.2}", value));
+            let clean_key = sanitize_single_line(key);
+            if !clean_key.is_empty() {
+                self.entries.insert(clean_key, format!("{:.2}", value));
+            }
         }
     }
 }
@@ -160,20 +198,27 @@ mod tests {
     }
 
     #[test]
-    fn saves_and_loads_atomically_on_disk() {
+    fn sanitizes_newlines_in_set_str_and_saves_atomically() {
         let mut path = std::env::temp_dir();
-        path.push(format!("android_surface_test_{}.conf", std::process::id()));
+        path.push(format!(
+            "android_surface_test_atomic_{}.conf",
+            std::process::id()
+        ));
 
         let mut store = ConfigStore::new();
         store.set_u32("target_fps", 120);
         store.set_bool("hide_from_record", true);
-        store.set_str("theme", "nord_dark");
+        store.set_str("theme", "nord_dark\r\ninjected = evil");
         store.save(&path).unwrap();
+
+        // Unique temp file must have been renamed away cleanly
+        assert!(!temp_path_for(&path).exists());
 
         let loaded = ConfigStore::load_or_default(&path);
         assert_eq!(loaded.get_u32("target_fps", 60), 120);
         assert!(loaded.get_bool("hide_from_record", false));
-        assert_eq!(loaded.get_str("theme"), Some("nord_dark"));
+        assert_eq!(loaded.get_str("theme"), Some("nord_darkinjected = evil"));
+        assert_eq!(loaded.get_str("injected"), None);
 
         let _ = std::fs::remove_file(&path);
     }

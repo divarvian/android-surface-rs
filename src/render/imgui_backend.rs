@@ -4,11 +4,12 @@
 //! - Synchronous user RGBA8 texture creation & automatic cleanup (`TextureStore`)
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use glow::HasContext;
 use imgui::internal::RawCast;
 
-use super::egl_context::{ANativeWindow, EglContext};
+use super::egl_context::{EglContext, NativeWindowHandle};
 use super::texture::{TextureOps, TextureStore};
 use super::theme::{apply_colors, apply_layout, ThemePalette, ThemePreset};
 
@@ -109,26 +110,86 @@ impl Default for UiFontConfig {
     }
 }
 
+/// Owns the `glow::Context`, an `imgui::Textures` map supporting removal of destroyed
+/// user textures, and the `imgui_glow_renderer::Renderer`.
+struct GlowBackend {
+    gl: Rc<glow::Context>,
+    texture_map: imgui::Textures<glow::Texture>,
+    renderer: imgui_glow_renderer::Renderer,
+}
+
+impl GlowBackend {
+    fn initialize(
+        gl: glow::Context,
+        imgui_context: &mut imgui::Context,
+    ) -> Result<Self, imgui_glow_renderer::InitError> {
+        let mut texture_map = imgui::Textures::new();
+        let renderer =
+            imgui_glow_renderer::Renderer::initialize(&gl, imgui_context, &mut texture_map, true)?;
+        Ok(Self {
+            gl: Rc::new(gl),
+            texture_map,
+            renderer,
+        })
+    }
+
+    #[inline]
+    fn gl_context(&self) -> &glow::Context {
+        &self.gl
+    }
+
+    #[inline]
+    fn render(
+        &mut self,
+        draw_data: &imgui::DrawData,
+    ) -> Result<(), imgui_glow_renderer::RenderError> {
+        self.renderer.render(&self.gl, &self.texture_map, draw_data)
+    }
+}
+
+impl Drop for GlowBackend {
+    fn drop(&mut self) {
+        self.renderer.destroy(&self.gl);
+    }
+}
+
+/// Compute the OpenGL ES bottom-left scissor rectangle `(x, y, w, h)` corresponding
+/// to the visible top-left ImGui viewport `[0..viewport_w, 0..viewport_h]` inside
+/// an `M × M` square surface.
+pub(crate) fn compute_clear_scissor(
+    surface_size: i32,
+    viewport_w: i32,
+    viewport_h: i32,
+) -> (i32, i32, i32, i32) {
+    let s = surface_size.max(1);
+    let w = viewport_w.clamp(1, s);
+    let h = viewport_h.clamp(1, s);
+    (0, s - h, w, h)
+}
+
 pub struct Renderer {
     pub imgui: imgui::Context,
     /// Dropped BEFORE `egl` so GL resources are destroyed while EGLContext is still current.
-    glow_renderer: Option<imgui_glow_renderer::AutoRenderer>,
+    glow_backend: Option<GlowBackend>,
     textures: TextureStore,
     egl: EglContext,
+    surface_size: i32,
+    viewport_w: i32,
+    viewport_h: i32,
     last_time: f64,
     active_font_name: String,
 }
 
 impl Renderer {
     /// Create a renderer with the default font configuration ([`UiFontConfig::default`]).
-    pub fn new(window: *mut ANativeWindow, surface_size: f32) -> Result<Self, String> {
+    pub fn new(window: NativeWindowHandle, surface_size: f32) -> Result<Self, String> {
         Self::new_with_font(window, surface_size, &UiFontConfig::default())
     }
 
     /// Create a new EGL + GLES3 + ImGui renderer bound to an `M × M` square surface
     /// with custom font settings.
     pub fn new_with_font(
-        window: *mut ANativeWindow,
+        window: NativeWindowHandle,
         surface_size: f32,
         font_cfg: &UiFontConfig,
     ) -> Result<Self, String> {
@@ -162,29 +223,41 @@ impl Renderer {
         apply_layout(imgui.style_mut(), scale_factor);
         apply_colors(imgui.style_mut(), &ThemePreset::default().palette());
 
-        let glow_renderer = imgui_glow_renderer::AutoRenderer::initialize(gl, &mut imgui)
-            .map_err(|e| format!("AutoRenderer init failed: {}", e))?;
+        let glow_backend = GlowBackend::initialize(gl, &mut imgui)
+            .map_err(|e| format!("Glow renderer init failed: {}", e))?;
 
         unsafe {
-            glow_renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
+            glow_backend.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
         }
+
+        let side = (surface_size.round() as i32).max(1);
 
         crate::log_i!(
             "Renderer ready (surface={}x{}, scale={:.2}, font={})",
-            surface_size as i32,
-            surface_size as i32,
+            side,
+            side,
             scale_factor,
             active_font_name
         );
 
         Ok(Self {
             imgui,
-            glow_renderer: Some(glow_renderer),
+            glow_backend: Some(glow_backend),
             textures: TextureStore::new(),
             egl,
+            surface_size: side,
+            viewport_w: side,
+            viewport_h: side,
             last_time: get_time_sec(),
             active_font_name,
         })
+    }
+
+    /// Update the active visible viewport dimensions (`width × height`) inside the
+    /// `M × M` square surface so `glClear` only clears visible pixels via scissor test.
+    pub fn set_viewport(&mut self, width: i32, height: i32) {
+        self.viewport_w = width.clamp(1, self.surface_size);
+        self.viewport_h = height.clamp(1, self.surface_size);
     }
 
     /// Name/description of the active loaded font (shown in Debug diagnostics).
@@ -209,11 +282,12 @@ impl Renderer {
         height: u32,
         rgba: &[u8],
     ) -> Result<imgui::TextureId, String> {
-        let renderer = self
-            .glow_renderer
+        let backend = self
+            .glow_backend
             .as_mut()
             .ok_or_else(|| "Renderer is shut down".to_string())?;
-        self.textures.create_rgba(renderer, width, height, rgba)
+        self.textures
+            .create_rgba(&backend.gl, &mut backend.texture_map, width, height, rgba)
     }
 
     /// Update an existing RGBA8 GPU texture in place.
@@ -224,17 +298,20 @@ impl Renderer {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), String> {
-        let renderer = self
-            .glow_renderer
+        let backend = self
+            .glow_backend
             .as_mut()
             .ok_or_else(|| "Renderer is shut down".to_string())?;
-        self.textures.update_rgba(renderer, id, width, height, rgba)
+        self.textures
+            .update_rgba(&backend.gl, id, width, height, rgba)
     }
 
     /// Destroy a user-created GPU texture.
     pub fn destroy_texture(&mut self, id: imgui::TextureId) -> bool {
-        match self.glow_renderer.as_mut() {
-            Some(renderer) => self.textures.destroy(renderer, id),
+        match self.glow_backend.as_mut() {
+            Some(backend) => self
+                .textures
+                .destroy(&backend.gl, &mut backend.texture_map, id),
             None => false,
         }
     }
@@ -264,19 +341,32 @@ impl Renderer {
         self.begin_imgui_frame();
 
         let result = {
-            // Disjoint field borrows: `self.imgui` vs `self.glow_renderer` + `self.textures`.
+            // Disjoint field borrows: `self.imgui` vs `self.glow_backend` + `self.textures`.
             let ui = self.imgui.frame();
-            let tex_ops = TextureOps::new(self.glow_renderer.as_mut(), &mut self.textures);
+            let tex_ops = match self.glow_backend.as_mut() {
+                Some(backend) => TextureOps::new(
+                    Some(&backend.gl),
+                    Some(&mut backend.texture_map),
+                    &mut self.textures,
+                ),
+                None => TextureOps::new(None, None, &mut self.textures),
+            };
             ui_fn(ui, tex_ops)
         };
 
         let draw_data = self.imgui.render();
 
-        if let Some(ref mut glow_renderer) = self.glow_renderer {
+        if let Some(ref mut glow_backend) = self.glow_backend {
+            let (sx, sy, sw, sh) =
+                compute_clear_scissor(self.surface_size, self.viewport_w, self.viewport_h);
             unsafe {
-                glow_renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
+                let gl = glow_backend.gl_context();
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(sx, sy, sw, sh);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                gl.disable(glow::SCISSOR_TEST);
             }
-            if let Err(e) = glow_renderer.render(draw_data) {
+            if let Err(e) = glow_backend.render(draw_data) {
                 crate::log_e!("ImGui draw render failed: {}", e);
             }
             if let Err(e) = self.egl.swap_buffers() {
@@ -287,29 +377,34 @@ impl Renderer {
         result
     }
 
-    /// Swap to a new `ANativeWindow` (e.g. when toggling `FLAG_SECURE` / Streamer Mode)
+    /// Swap to a new [`NativeWindowHandle`] (e.g. when toggling `FLAG_SECURE` / Streamer Mode)
     /// without destroying EGLContext, shaders, font textures, user textures, or ImGui state.
     pub fn update_surface(
         &mut self,
-        window: *mut ANativeWindow,
+        window: NativeWindowHandle,
         surface_size: f32,
     ) -> Result<(), String> {
         self.egl.update_surface(window)?;
+        let side = (surface_size.round() as i32).max(1);
+        self.surface_size = side;
+        self.viewport_w = self.viewport_w.clamp(1, side);
+        self.viewport_h = self.viewport_h.clamp(1, side);
         self.imgui.io_mut().display_size = [surface_size, surface_size];
-        if let Some(ref glow_renderer) = self.glow_renderer {
+        if let Some(ref glow_backend) = self.glow_backend {
             unsafe {
-                glow_renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
+                glow_backend.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
             }
         }
         Ok(())
     }
 
-    /// Explicit, properly-ordered shutdown: user GL textures -> AutoRenderer -> EGLContext.
+    /// Explicit, properly-ordered shutdown: user GL textures -> GlowBackend -> EGLContext.
     pub fn shutdown(&mut self) {
-        if let Some(mut glow_renderer) = self.glow_renderer.take() {
+        if let Some(mut glow_backend) = self.glow_backend.take() {
             let _ = self.egl.make_current();
-            self.textures.cleanup_all(&mut glow_renderer);
-            drop(glow_renderer);
+            self.textures
+                .cleanup_all(&glow_backend.gl, &mut glow_backend.texture_map);
+            drop(glow_backend);
         }
         self.egl.shutdown();
     }
@@ -585,5 +680,18 @@ mod tests {
         assert!(label.contains("ImGui Builtin"));
         let built = unsafe { ctx.fonts().raw_mut().TexReady } || build_font_atlas_checked(&mut ctx);
         assert!(built);
+    }
+
+    #[test]
+    fn compute_clear_scissor_maps_top_left_viewport_into_bottom_left_gl() {
+        // Portrait 1080x2400 inside 2400x2400 square surface
+        assert_eq!(compute_clear_scissor(2400, 1080, 2400), (0, 0, 1080, 2400));
+        // Landscape 2400x1080 inside 2400x2400 square surface -> top 1080px = GL y=1320..2400
+        assert_eq!(
+            compute_clear_scissor(2400, 2400, 1080),
+            (0, 1320, 2400, 1080)
+        );
+        // Clamps out-of-bounds dimensions safely
+        assert_eq!(compute_clear_scissor(1000, 5000, 0), (0, 999, 1000, 1));
     }
 }

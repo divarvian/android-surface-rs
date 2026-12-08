@@ -1,4 +1,4 @@
-//! Standalone demo binary for `android-surface` v0.4.0.
+//! Standalone demo binary for `android-surface` v0.7.0.
 //!
 //! Demonstrates:
 //! - Zero-dependency `ConfigStore` auto-loading & auto-saving (`/data/local/tmp/android-surface.conf`)

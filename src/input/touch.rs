@@ -110,6 +110,173 @@ impl Default for DeviceSlots {
     }
 }
 
+/// Pure, testable MT-B event router separating UI-captured fingers from `/dev/uinput` passthrough.
+struct TouchRouterState {
+    dev_slots: Vec<DeviceSlots>,
+    next_virtual_tid: i32,
+    virt_slot_in_use: [bool; PHYSICAL_VIRTUAL_SLOTS],
+}
+
+impl TouchRouterState {
+    fn new(device_count: usize) -> Self {
+        Self {
+            dev_slots: (0..device_count).map(|_| DeviceSlots::default()).collect(),
+            next_virtual_tid: 1,
+            virt_slot_in_use: [false; PHYSICAL_VIRTUAL_SLOTS],
+        }
+    }
+
+    fn apply_abs_event(&mut self, dev_idx: usize, code: u16, value: i32) {
+        let state = &mut self.dev_slots[dev_idx];
+        match code {
+            ABS_MT_SLOT => {
+                if value >= 0 && (value as usize) < MAX_SLOTS {
+                    state.current_slot = value as usize;
+                }
+            }
+            ABS_MT_TRACKING_ID => {
+                let slot = &mut state.slots[state.current_slot];
+                slot.tracking_id = value;
+                if let Some(vs) = slot.virtual_slot.take() {
+                    self.virt_slot_in_use[vs] = false;
+                }
+                slot.active = value != -1;
+                slot.capture = SlotCapture::Undecided;
+                slot.virtual_tid = -1;
+            }
+            ABS_MT_POSITION_X => {
+                state.slots[state.current_slot].raw_x = value;
+            }
+            ABS_MT_POSITION_Y => {
+                state.slots[state.current_slot].raw_y = value;
+            }
+            ABS_MT_TOUCH_MAJOR => {
+                state.slots[state.current_slot].touch_major = value;
+            }
+            _ => {}
+        }
+    }
+
+    /// Process a batch of evdev events, invoking `on_syn_report` immediately upon every
+    /// `EV_SYN / SYN_REPORT` so fast `DOWN -> SYN_REPORT -> UP -> SYN_REPORT` taps in
+    /// a single `read()` batch are never collapsed or dropped.
+    fn process_event_batch<F>(
+        &mut self,
+        dev_idx: usize,
+        events: &[InputEvent],
+        mut on_syn_report: F,
+    ) where
+        F: FnMut(&mut Self),
+    {
+        for ev in events {
+            if ev.type_ == EV_ABS {
+                self.apply_abs_event(dev_idx, ev.code, ev.value);
+            } else if ev.type_ == EV_SYN && ev.code == SYN_REPORT {
+                on_syn_report(self);
+            }
+        }
+    }
+
+    /// Run hit-testing on newly active slots and build the current UI touch point +
+    /// passthrough `VirtualFinger` snapshot.
+    fn compute_frame(
+        &mut self,
+        dev_bounds: &[TouchAxisBounds],
+        viewport: ScreenViewport,
+        ui_rects: &[UiRect],
+        virt_range: Option<(i32, i32)>,
+    ) -> (Option<(f32, f32)>, [VirtualFinger; MAX_VIRTUAL_SLOTS]) {
+        let mut ui_touch: Option<(f32, f32)> = None;
+        let mut virt_fingers = [VirtualFinger::default(); MAX_VIRTUAL_SLOTS];
+
+        for (dev_idx, &bounds) in dev_bounds.iter().enumerate() {
+            for slot in &mut self.dev_slots[dev_idx].slots {
+                if !slot.active {
+                    continue;
+                }
+
+                let screen_pt = raw_to_screen(slot.raw_x, slot.raw_y, bounds, viewport);
+
+                // Decide ownership once when the finger first touches down.
+                if slot.capture == SlotCapture::Undecided {
+                    let hit_ui = match screen_pt {
+                        Some((sx, sy)) => hit_test_rects(sx, sy, ui_rects),
+                        None => false,
+                    };
+                    slot.capture = if hit_ui {
+                        SlotCapture::CapturedByUi
+                    } else {
+                        SlotCapture::Passthrough
+                    };
+                }
+
+                match slot.capture {
+                    SlotCapture::CapturedByUi => {
+                        if ui_touch.is_none() {
+                            ui_touch = screen_pt;
+                        }
+                    }
+                    SlotCapture::Passthrough => {
+                        if let Some((virt_max_x, virt_max_y)) = virt_range {
+                            // Allocate a stable virtual slot for the finger's lifetime
+                            if slot.virtual_slot.is_none() {
+                                if let Some(free_slot) =
+                                    self.virt_slot_in_use.iter().position(|&used| !used)
+                                {
+                                    self.virt_slot_in_use[free_slot] = true;
+                                    slot.virtual_slot = Some(free_slot);
+                                    slot.virtual_tid = self.next_virtual_tid;
+                                    self.next_virtual_tid = if self.next_virtual_tid >= 65000 {
+                                        1
+                                    } else {
+                                        self.next_virtual_tid + 1
+                                    };
+                                }
+                            }
+                            if let Some(vs) = slot.virtual_slot {
+                                let (vx, vy) = scale_raw_to_virtual(
+                                    slot.raw_x, slot.raw_y, bounds, virt_max_x, virt_max_y,
+                                );
+                                virt_fingers[vs] = VirtualFinger {
+                                    active: true,
+                                    tracking_id: slot.virtual_tid,
+                                    x: vx,
+                                    y: vy,
+                                    touch_major: slot.touch_major,
+                                };
+                            }
+                        }
+                    }
+                    SlotCapture::Undecided => {}
+                }
+            }
+        }
+
+        (ui_touch, virt_fingers)
+    }
+}
+
+fn publish_ui_pointer(
+    ptr: &mut UiPointerState,
+    ui_touch: Option<(f32, f32)>,
+    ui_activity_seq: &AtomicU64,
+) {
+    if let Some((sx, sy)) = ui_touch {
+        if !ptr.down && ptr.pending_press.is_none() {
+            ptr.pending_press = Some((sx, sy));
+        }
+        ptr.x = sx;
+        ptr.y = sy;
+        ptr.down = true;
+        ui_activity_seq.fetch_add(1, Ordering::Relaxed);
+    } else {
+        if ptr.down {
+            ui_activity_seq.fetch_add(1, Ordering::Relaxed);
+        }
+        ptr.down = false;
+    }
+}
+
 /// Shared state published by the render thread for instant hit-testing & rotation sync.
 struct OverlayHitState {
     viewport: ScreenViewport,
@@ -406,10 +573,13 @@ impl InputManager {
     }
 
     /// Update screen orientation/dimensions and active ImGui window rects for hit-testing.
-    pub fn set_overlay_state(&self, viewport: ScreenViewport, ui_rects: Vec<UiRect>) {
+    ///
+    /// Reuses the internal rect buffer capacity to avoid per-frame allocations.
+    pub fn set_overlay_state(&self, viewport: ScreenViewport, ui_rects: impl AsRef<[UiRect]>) {
         if let Ok(mut guard) = self.overlay_state.lock() {
             guard.viewport = viewport;
-            guard.ui_rects = ui_rects;
+            guard.ui_rects.clear();
+            guard.ui_rects.extend_from_slice(ui_rects.as_ref());
         }
     }
 
@@ -462,13 +632,53 @@ impl InputManager {
                 });
             }
 
-            let mut dev_slots: Vec<DeviceSlots> =
-                (0..devices.len()).map(|_| DeviceSlots::default()).collect();
+            let dev_bounds: Vec<TouchAxisBounds> = devices.iter().map(|d| d.bounds).collect();
+            let mut router = TouchRouterState::new(devices.len());
             let mut read_buf = [InputEvent::default(); READ_BATCH_SIZE];
-            let mut next_virtual_tid: i32 = 1;
-            let mut virt_slot_in_use = [false; PHYSICAL_VIRTUAL_SLOTS];
             let mut injection_engine = InjectionEngine::default();
             let mut pending_cmds = Vec::with_capacity(8);
+            let mut ui_rects_scratch: Vec<UiRect> = Vec::with_capacity(8);
+
+            let mut flush_frame = |router: &mut TouchRouterState,
+                                   virtual_touch: &mut Option<VirtualTouch>,
+                                   injection_engine: &mut InjectionEngine,
+                                   publish_ui: bool| {
+                let viewport = match overlay_state.lock() {
+                    Ok(guard) => {
+                        ui_rects_scratch.clear();
+                        ui_rects_scratch.extend_from_slice(&guard.ui_rects);
+                        guard.viewport
+                    }
+                    Err(_) => return,
+                };
+
+                let virt_range = if mode == InputMode::UinputPassthrough {
+                    virtual_touch.as_ref().map(|vt| (vt.max_x(), vt.max_y()))
+                } else {
+                    None
+                };
+
+                let (ui_touch, mut virt_fingers) =
+                    router.compute_frame(&dev_bounds, viewport, &ui_rects_scratch, virt_range);
+
+                if publish_ui {
+                    if let Ok(mut ptr) = ui_pointer.lock() {
+                        publish_ui_pointer(&mut ptr, ui_touch, &ui_activity_seq);
+                    }
+                }
+
+                // Merge injected fingers into dedicated slots 8..10 and flush to `/dev/uinput`
+                if let Some(ref mut vt) = virtual_touch {
+                    let _ = injection_engine.step_into(
+                        std::time::Instant::now(),
+                        viewport,
+                        vt.max_x(),
+                        vt.max_y(),
+                        &mut virt_fingers,
+                    );
+                    vt.sync_fingers(&virt_fingers);
+                }
+            };
 
             while running.load(Ordering::SeqCst) {
                 let poll_timeout_ms = if injection_engine.has_timed_gesture() {
@@ -524,7 +734,7 @@ impl InputManager {
                     inject_dirty = true;
                 }
 
-                let mut sync_needed = false;
+                let mut flushed_uinput = false;
 
                 for (dev_idx, dev) in devices.iter().enumerate() {
                     let revents = poll_fds[dev_idx + 2].revents;
@@ -551,50 +761,13 @@ impl InputManager {
                         }
 
                         let ev_count = (bytes as usize) / std::mem::size_of::<InputEvent>();
-                        let state = &mut dev_slots[dev_idx];
 
-                        for ev in &read_buf[..ev_count] {
-                            if ev.type_ == EV_ABS {
-                                match ev.code {
-                                    ABS_MT_SLOT => {
-                                        if ev.value >= 0 && (ev.value as usize) < MAX_SLOTS {
-                                            state.current_slot = ev.value as usize;
-                                        }
-                                    }
-                                    ABS_MT_TRACKING_ID => {
-                                        let slot = &mut state.slots[state.current_slot];
-                                        slot.tracking_id = ev.value;
-                                        if ev.value == -1 {
-                                            if let Some(vs) = slot.virtual_slot.take() {
-                                                virt_slot_in_use[vs] = false;
-                                            }
-                                            slot.active = false;
-                                            slot.capture = SlotCapture::Undecided;
-                                            slot.virtual_tid = -1;
-                                        } else {
-                                            if let Some(vs) = slot.virtual_slot.take() {
-                                                virt_slot_in_use[vs] = false;
-                                            }
-                                            slot.active = true;
-                                            slot.capture = SlotCapture::Undecided;
-                                            slot.virtual_tid = -1;
-                                        }
-                                    }
-                                    ABS_MT_POSITION_X => {
-                                        state.slots[state.current_slot].raw_x = ev.value;
-                                    }
-                                    ABS_MT_POSITION_Y => {
-                                        state.slots[state.current_slot].raw_y = ev.value;
-                                    }
-                                    ABS_MT_TOUCH_MAJOR => {
-                                        state.slots[state.current_slot].touch_major = ev.value;
-                                    }
-                                    _ => {}
-                                }
-                            } else if ev.type_ == EV_SYN && ev.code == SYN_REPORT {
-                                sync_needed = true;
-                            }
-                        }
+                        // Flush immediately on every SYN_REPORT within the batch so fast
+                        // DOWN -> SYN_REPORT -> UP -> SYN_REPORT taps are never dropped.
+                        router.process_event_batch(dev_idx, &read_buf[..ev_count], |router| {
+                            flush_frame(router, &mut virtual_touch, &mut injection_engine, true);
+                            flushed_uinput = true;
+                        });
 
                         if ev_count < READ_BATCH_SIZE {
                             break;
@@ -602,118 +775,13 @@ impl InputManager {
                     }
                 }
 
-                if !sync_needed && !inject_dirty {
-                    continue;
-                }
-
-                // Snapshot current viewport & UI rects once per SYN_REPORT.
-                let (viewport, ui_rects) = match overlay_state.lock() {
-                    Ok(guard) => (guard.viewport, guard.ui_rects.clone()),
-                    Err(_) => continue,
-                };
-
-                let mut ui_touch: Option<(f32, f32)> = None;
-                let mut virt_fingers = [VirtualFinger::default(); MAX_VIRTUAL_SLOTS];
-
-                for (dev_idx, dev) in devices.iter().enumerate() {
-                    for slot in &mut dev_slots[dev_idx].slots {
-                        if !slot.active {
-                            continue;
-                        }
-
-                        let screen_pt = raw_to_screen(slot.raw_x, slot.raw_y, dev.bounds, viewport);
-
-                        // Decide ownership once when the finger first touches down.
-                        if slot.capture == SlotCapture::Undecided {
-                            let hit_ui = match screen_pt {
-                                Some((sx, sy)) => hit_test_rects(sx, sy, &ui_rects),
-                                None => false,
-                            };
-                            slot.capture = if hit_ui {
-                                SlotCapture::CapturedByUi
-                            } else {
-                                SlotCapture::Passthrough
-                            };
-                        }
-
-                        match slot.capture {
-                            SlotCapture::CapturedByUi => {
-                                if ui_touch.is_none() {
-                                    ui_touch = screen_pt;
-                                }
-                            }
-                            SlotCapture::Passthrough => {
-                                if mode == InputMode::UinputPassthrough {
-                                    if let Some(ref vt) = virtual_touch {
-                                        // Allocate a stable virtual slot for the finger's lifetime
-                                        if slot.virtual_slot.is_none() {
-                                            if let Some(free_slot) =
-                                                virt_slot_in_use.iter().position(|&used| !used)
-                                            {
-                                                virt_slot_in_use[free_slot] = true;
-                                                slot.virtual_slot = Some(free_slot);
-                                                slot.virtual_tid = next_virtual_tid;
-                                                next_virtual_tid = if next_virtual_tid >= 65000 {
-                                                    1
-                                                } else {
-                                                    next_virtual_tid + 1
-                                                };
-                                            }
-                                        }
-                                        if let Some(vs) = slot.virtual_slot {
-                                            let (vx, vy) = scale_raw_to_virtual(
-                                                slot.raw_x,
-                                                slot.raw_y,
-                                                dev.bounds,
-                                                vt.max_x(),
-                                                vt.max_y(),
-                                            );
-                                            virt_fingers[vs] = VirtualFinger {
-                                                active: true,
-                                                tracking_id: slot.virtual_tid,
-                                                x: vx,
-                                                y: vy,
-                                                touch_major: slot.touch_major,
-                                            };
-                                        }
-                                    }
-                                }
-                            }
-                            SlotCapture::Undecided => {}
-                        }
-                    }
-                }
-
-                // Publish UI pointer state only on physical SYN_REPORT
-                if sync_needed {
-                    if let Ok(mut ptr) = ui_pointer.lock() {
-                        if let Some((sx, sy)) = ui_touch {
-                            if !ptr.down {
-                                ptr.pending_press = Some((sx, sy));
-                            }
-                            ptr.x = sx;
-                            ptr.y = sy;
-                            ptr.down = true;
-                            ui_activity_seq.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            if ptr.down {
-                                ui_activity_seq.fetch_add(1, Ordering::Relaxed);
-                            }
-                            ptr.down = false;
-                        }
-                    }
-                }
-
-                // Merge injected fingers into dedicated slots 8..10 and flush to `/dev/uinput`
-                if let Some(ref mut vt) = virtual_touch {
-                    let _ = injection_engine.step_into(
-                        std::time::Instant::now(),
-                        viewport,
-                        vt.max_x(),
-                        vt.max_y(),
-                        &mut virt_fingers,
+                if inject_dirty && !flushed_uinput {
+                    flush_frame(
+                        &mut router,
+                        &mut virtual_touch,
+                        &mut injection_engine,
+                        false,
                     );
-                    vt.sync_fingers(&virt_fingers);
                 }
             }
 
@@ -861,5 +929,124 @@ mod tests {
         let (p5, pos5, _) = step_pointer_phase(p4, false, 180.0, 250.0, None);
         assert_eq!(p5, PointerPhase::Idle);
         assert_eq!(pos5, [-f32::MAX, -f32::MAX]);
+    }
+
+    fn ev(type_: u16, code: u16, value: i32) -> InputEvent {
+        InputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_,
+            code,
+            value,
+        }
+    }
+
+    #[test]
+    fn single_batch_fast_tap_inside_ui_rect_is_not_dropped() {
+        let bounds = [TouchAxisBounds {
+            min_x: 0,
+            max_x: 1000,
+            min_y: 0,
+            max_y: 2000,
+        }];
+        let viewport = ScreenViewport {
+            orientation: 0,
+            width: 1000,
+            height: 2000,
+        };
+        let ui_rects = [UiRect::new(100.0, 100.0, 400.0, 400.0)];
+
+        // Single evdev read() batch containing DOWN -> SYN_REPORT -> UP -> SYN_REPORT
+        let batch = [
+            ev(EV_ABS, ABS_MT_SLOT, 0),
+            ev(EV_ABS, ABS_MT_TRACKING_ID, 77),
+            ev(EV_ABS, ABS_MT_POSITION_X, 250),
+            ev(EV_ABS, ABS_MT_POSITION_Y, 300),
+            ev(EV_SYN, SYN_REPORT, 0),
+            ev(EV_ABS, ABS_MT_TRACKING_ID, -1),
+            ev(EV_SYN, SYN_REPORT, 0),
+        ];
+
+        let mut router = TouchRouterState::new(1);
+        let mut ptr = UiPointerState::default();
+        let seq = AtomicU64::new(0);
+        let mut syn_frames = Vec::new();
+
+        router.process_event_batch(0, &batch, |r| {
+            let (ui_touch, virt_fingers) =
+                r.compute_frame(&bounds, viewport, &ui_rects, Some((1000, 2000)));
+            publish_ui_pointer(&mut ptr, ui_touch, &seq);
+            syn_frames.push((ui_touch, virt_fingers[0].active));
+        });
+
+        // Two distinct SYN_REPORT frames must have been processed: DOWN then UP.
+        assert_eq!(syn_frames.len(), 2);
+        assert_eq!(syn_frames[0], (Some((250.0, 300.0)), false));
+        assert_eq!(syn_frames[1], (None, false));
+
+        // Pointer state has latched the press even though the finger already lifted!
+        assert_eq!(ptr.pending_press, Some((250.0, 300.0)));
+        assert!(!ptr.down);
+        assert_eq!(seq.load(Ordering::Relaxed), 2);
+
+        // And stepping the ImGui pointer phase delivers Hover -> Press -> Release -> Idle
+        let (p1, pos1, d1) = step_pointer_phase(
+            PointerPhase::Idle,
+            ptr.down,
+            ptr.x,
+            ptr.y,
+            ptr.pending_press.take(),
+        );
+        assert_eq!((pos1, d1), ([250.0, 300.0], false));
+        let (p2, pos2, d2) = step_pointer_phase(p1, ptr.down, ptr.x, ptr.y, None);
+        assert_eq!((pos2, d2), ([250.0, 300.0], true));
+        let (p3, pos3, d3) = step_pointer_phase(p2, ptr.down, ptr.x, ptr.y, None);
+        assert_eq!((pos3, d3), ([250.0, 300.0], false));
+        let (p4, _, _) = step_pointer_phase(p3, ptr.down, ptr.x, ptr.y, None);
+        assert_eq!(p4, PointerPhase::Idle);
+    }
+
+    #[test]
+    fn single_batch_fast_tap_outside_ui_forwards_passthrough_down_and_up() {
+        let bounds = [TouchAxisBounds {
+            min_x: 0,
+            max_x: 1000,
+            min_y: 0,
+            max_y: 2000,
+        }];
+        let viewport = ScreenViewport {
+            orientation: 0,
+            width: 1000,
+            height: 2000,
+        };
+        let ui_rects = [UiRect::new(100.0, 100.0, 200.0, 200.0)];
+
+        // Tap at (700, 1500) outside UI rect: DOWN -> SYN_REPORT -> UP -> SYN_REPORT in one batch
+        let batch = [
+            ev(EV_ABS, ABS_MT_SLOT, 0),
+            ev(EV_ABS, ABS_MT_TRACKING_ID, 88),
+            ev(EV_ABS, ABS_MT_POSITION_X, 700),
+            ev(EV_ABS, ABS_MT_POSITION_Y, 1500),
+            ev(EV_SYN, SYN_REPORT, 0),
+            ev(EV_ABS, ABS_MT_TRACKING_ID, -1),
+            ev(EV_SYN, SYN_REPORT, 0),
+        ];
+
+        let mut router = TouchRouterState::new(1);
+        let mut synced_frames = Vec::new();
+
+        router.process_event_batch(0, &batch, |r| {
+            let (ui_touch, virt_fingers) =
+                r.compute_frame(&bounds, viewport, &ui_rects, Some((1000, 2000)));
+            assert!(ui_touch.is_none());
+            synced_frames.push(virt_fingers[0]);
+        });
+
+        assert_eq!(synced_frames.len(), 2);
+        assert!(synced_frames[0].active);
+        assert_eq!(synced_frames[0].x, 700);
+        assert_eq!(synced_frames[0].y, 1500);
+        assert!(synced_frames[0].tracking_id > 0);
+        assert!(!synced_frames[1].active);
     }
 }
